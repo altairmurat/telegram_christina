@@ -4,11 +4,11 @@
 
 ## 🚀 Основные возможности
 
-1. **Google Gemini AI (`gemini-3.5-flash-lite`):**
+1. **Google Gemini AI (по умолчанию `gemini-3.5-flash-lite`, меняется через `GEMINI_MODEL`):**
    * **Голосовые сообщения:** прямое распознавание аудио `audio/ogg` без промежуточной конвертации.
    * **Мультимодальное зрение (до 10 фото):** одновременный анализ альбомов и серий фотографий вместе с подписью или последующим промптом.
    * **Генерация PDF через LaTeX:** автоматическое создание научных и учебных PDF-документов с формулами (`XeLaTeX`) по текстовому или голосовому запросу.
-   * **Умный чат:** изолированный контекст диалога (до 10 пар сообщений) для каждого пользователя.
+   * **Умный чат:** изолированный контекст диалога (последние 5 пар сообщений) для каждого пользователя.
 
 2. **Работа с Gmail:**
    * Автоматическое распознавание намерений написать письмо (Structured Outputs с Pydantic).
@@ -30,7 +30,7 @@
 * **FastAPI + Uvicorn** (OAuth PKCE & WebApp backend)
 * **google-genai** (Google Gemini API)
 * **Playwright** (Headless browser automation)
-* **SQLAlchemy** (SQLite storage)
+* **SQLAlchemy** (SQLite локально / PostgreSQL в продакшене)
 * **Cryptography** (Fernet encryption)
 
 ## 📦 Установка и запуск
@@ -52,6 +52,11 @@
    ```bash
    cp .env.example .env
    ```
+   `SECRETS_ENCRYPTION_KEY` обязателен (Fernet-ключ):
+   ```bash
+   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+   ```
+   Для Telegram Mini App (редактор черновиков, InstaSwipe) `WEBAPP_URL` должен быть публичным `https://` адресом.
 
 4. Запустите приложение:
    ```bash

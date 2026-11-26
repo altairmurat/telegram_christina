@@ -1,23 +1,7 @@
-from sqlalchemy import Column, Integer, Float, String, ForeignKey, Text, BigInteger, DateTime, Boolean
+from sqlalchemy import Column, Integer, String, Text, BigInteger, DateTime, Boolean
 import datetime
 from database import Base
 
-class User(Base):
-    __tablename__ = "users"
-    id = Column(Integer, primary_key=True)
-    telegram_user_id = Column(BigInteger, unique=True)
-    username = Column(String, nullable=True)
-
-class Contact(Base):
-    __tablename__ = "contacts"
-    
-    id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"))
-    display_name = Column(String)
-    email = Column(String)
-    source = Column(String)
-    confidence = Column(Float, default=1.0)
-    
 class GoogleAccount(Base):
     __tablename__ = "google_accounts"
     id = Column(Integer, primary_key=True)

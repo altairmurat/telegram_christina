@@ -1,7 +1,7 @@
 import ast
 import base64
 import os
-import traceback
+import re
 from typing import Literal
 import requests
 from pydantic import BaseModel, Field
@@ -298,6 +298,9 @@ def push_commit_to_github(
 
 def rollback_github_branch(target_commit_sha: str) -> dict:
     """Откатывает ветку на указанный SHA коммита (создавая новый коммит с деревом от старого коммита, без force-push)."""
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", (target_commit_sha or "").strip()):
+        raise ValueError(f"Некорректный SHA коммита: {target_commit_sha!r}")
+    target_commit_sha = target_commit_sha.strip()
     token = get_github_token()
     if not token:
         raise RuntimeError("Не найден GitHub токен в переменных окружения.")
@@ -345,6 +348,50 @@ def rollback_github_branch(target_commit_sha: str) -> dict:
     }
 
 
+def _is_forbidden_path(path: str) -> bool:
+    """Агенту запрещено трогать секреты, сам agy_self_improve.py, скрытые файлы/папки (.github/workflows и т.п.)
+    и выходить за пределы репозитория."""
+    if not path or path in IGNORED_PATHS or path == "agy_self_improve.py":
+        return True
+    parts = path.replace("\\", "/").split("/")
+    return any(not part or part.startswith(".") for part in parts)
+
+
+def _apply_plan(plan: SelfImprovementPlan, repo_files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Применяет модификации из плана к снимку репозитория. Возвращает (изменённые файлы, ошибки)."""
+    modified_files: dict[str, str] = {}
+    errors: list[str] = []
+    for mod in plan.modifications:
+        path = mod.filepath.strip().lstrip("/")
+        if _is_forbidden_path(path):
+            print(f"[AGY] Пропускаю запрещённый путь: {path or '<пустой путь>'}")
+            continue
+
+        if mod.operation in ("create", "overwrite") or path not in repo_files:
+            if not mod.full_content.strip():
+                errors.append(f"Пустой контент для файла {path}")
+                continue
+            new_content = mod.full_content.replace("\r\n", "\n")
+        else:
+            cur_content = modified_files.get(path, repo_files[path])
+            for idx, p in enumerate(mod.patches):
+                updated = _apply_single_patch(cur_content, p.target, p.replacement)
+                if updated is None:
+                    errors.append(f"Не удалось найти блок target #{idx+1} в файле {path}")
+                else:
+                    cur_content = updated
+            new_content = cur_content
+
+        if new_content == repo_files.get(path):
+            continue
+        syn_err = _validate_python_syntax(path, new_content)
+        if syn_err:
+            errors.append(syn_err)
+        else:
+            modified_files[path] = new_content
+    return modified_files, errors
+
+
 def execute_self_improvement_sync(user_instruction: str) -> dict:
     token = get_github_token()
     if not token:
@@ -379,68 +426,19 @@ def execute_self_improvement_sync(user_instruction: str) -> dict:
     if not plan.modifications:
         raise RuntimeError(f"Агент не предложил изменений в файлах.\nОтвет: {plan.summary_ru}")
 
-    modified_files: dict[str, str] = {}
-    patch_errors: list[str] = []
-
-    for mod in plan.modifications:
-        path = mod.filepath.strip().lstrip("/")
-        if path in IGNORED_PATHS or path == "agy_self_improve.py":
-            continue
-
-        if mod.operation in ("create", "overwrite") or path not in repo_files:
-            if not mod.full_content.strip():
-                patch_errors.append(f"Пустой контент для файла {path}")
-                continue
-            new_content = mod.full_content.replace("\r\n", "\n")
-        else:
-            cur_content = modified_files.get(path, repo_files[path])
-            for idx, p in enumerate(mod.patches):
-                updated = _apply_single_patch(cur_content, p.target, p.replacement)
-                if updated is None:
-                    patch_errors.append(f"Не удалось найти блок target #{idx+1} в файле {path}")
-                else:
-                    cur_content = updated
-            new_content = cur_content
-
-        syn_err = _validate_python_syntax(path, new_content)
-        if syn_err:
-            patch_errors.append(syn_err)
-        else:
-            modified_files[path] = new_content
+    modified_files, patch_errors = _apply_plan(plan, repo_files)
 
     # Если возникла ошибка применения патча или синтаксиса, даём Gemini 1 автоматическую попытку исправить
     if patch_errors:
         repair_prompt = (
-            f"При применении твоих изменений возникли следующие ошибки:\n"
+            "При применении твоих изменений возникли следующие ошибки:\n"
             + "\n".join(patch_errors)
             + f"\n\nИсходная задача владельца: {user_instruction}\n"
             "Исправь патчи так, чтобы `target` в точности совпадал с исходным файлом и синтаксис Python был на 100% валидным!\n\n"
             f"{codebase_str}"
         )
         plan = _call_gemini_coder(system_instruction, repair_prompt)
-        modified_files.clear()
-        final_errors = []
-        for mod in plan.modifications:
-            path = mod.filepath.strip().lstrip("/")
-            if path in IGNORED_PATHS or path == "agy_self_improve.py":
-                continue
-            if mod.operation in ("create", "overwrite") or path not in repo_files:
-                new_content = mod.full_content.replace("\r\n", "\n")
-            else:
-                cur_content = modified_files.get(path, repo_files[path])
-                for idx, p in enumerate(mod.patches):
-                    updated = _apply_single_patch(cur_content, p.target, p.replacement)
-                    if updated is None:
-                        final_errors.append(f"Не найден target #{idx+1} в {path}")
-                    else:
-                        cur_content = updated
-                new_content = cur_content
-            syn_err = _validate_python_syntax(path, new_content)
-            if syn_err:
-                final_errors.append(syn_err)
-            else:
-                modified_files[path] = new_content
-
+        modified_files, final_errors = _apply_plan(plan, repo_files)
         if final_errors:
             raise RuntimeError("Авто-проверка кода остановила пуш из-за ошибок:\n" + "\n".join(final_errors))
 

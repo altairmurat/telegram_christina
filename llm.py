@@ -1,9 +1,10 @@
-import os, re, asyncio, datetime, requests
+import os, re, asyncio, requests
 from collections import defaultdict, deque
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 from env import GEMINI_API_KEY
+from timezone_helper import get_user_now
 
 if not GEMINI_API_KEY:
     raise RuntimeError("GEMINI_API_KEY not found in .env")
@@ -186,8 +187,8 @@ class UserIntent(BaseModel):
     is_calendar: bool = Field(default=False, description="True if intent == 'calendar' or user asks about calendar/plans/reminders")
     calendar_action: str = Field(default="create", description="'create' to add/schedule event or reminder, 'list' to view upcoming calendar plans")
     calendar_summary: str = Field(default="", description="Clean, concise title of the plan/task, e.g. 'Сделать домашку по физике'")
-    calendar_start_iso: str = Field(default="", description="Start time in ISO 8601 (YYYY-MM-DDTHH:MM:SS) in Asia/Seoul (UTC+9) timezone, calculated strictly from Current time and user prompt")
-    calendar_end_iso: str = Field(default="", description="End time in ISO 8601 (YYYY-MM-DDTHH:MM:SS) in Asia/Seoul (UTC+9), default 1 hour after start if not specified")
+    calendar_start_iso: str = Field(default="", description="Start time in ISO 8601 (YYYY-MM-DDTHH:MM:SS) in the user's local timezone (given in the prompt), calculated strictly from the current local time and user prompt")
+    calendar_end_iso: str = Field(default="", description="End time in ISO 8601 (YYYY-MM-DDTHH:MM:SS) in the user's local timezone, default 1 hour after start if not specified")
     is_important: bool = Field(default=False, description="True if user mentioned 'оч важно', 'срочно', 'супер важно', 'важно', 'high priority'")
     reminder_minutes: list[int] = Field(
         default_factory=lambda: [15],
@@ -211,8 +212,6 @@ EmailIntent = UserIntent
 class EmailDraft(BaseModel):
     subject: str = Field(description="Email subject line")
     body: str = Field(description="Email body text")
-
-from timezone_helper import get_user_now
 
 async def parse_user_intent(text: str, user_id: int | None = None) -> UserIntent:
     """Определяет намерение пользователя (video / event_register / calendar / email / pdf / portal / group_query / обычный чат) через структурированный вывод Gemini."""
@@ -264,13 +263,14 @@ async def answer_with_group_context(user_query: str, group_context_text: str, us
 2. Укажи автора, дату или топик, если это полезно.
 3. Если информации недостаточно или в этих сообщениях её нет, прямо и честно скажи об этом."""
 
-    hist.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt)]))
+    user_turn = types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
     cfg = types.GenerateContentConfig(
         system_instruction="Ты персональный ассистент Кристина. Ты помогаешь ориентироваться в сообщениях и топиках группы Telegram. Отвечай кратко, понятно и дружелюбно." + TG_HTML_STYLE_INSTRUCTION,
         temperature=0.4
     )
-    res = await client.aio.models.generate_content(model=MODEL, contents=list(hist), config=cfg)
-    reply = (res.text or "").strip()
+    res = await client.aio.models.generate_content(model=MODEL, contents=[*list(hist), user_turn], config=cfg)
+    reply = (res.text or "").strip() or "Не получилось сформулировать ответ, попробуй переспросить."
+    hist.append(user_turn)
     hist.append(types.Content(role="model", parts=[types.Part.from_text(text=reply)]))
     return reply
 
@@ -326,11 +326,11 @@ async def process_pdf_document(
     return reply
 
 async def ask_gemini(chat_text: str, user_id: int | None = None) -> str:
-    """Асинхронный диалог с моделью с изолированной историей (10 пар сообщений), фото-памятью, контекстом PDF и портала DGIST."""
+    """Асинхронный диалог с моделью с изолированной историей (5 пар сообщений), фото-памятью, контекстом PDF и портала DGIST."""
     now_dt, tz_name, tz_offset = get_user_now(user_id)
     now_str = now_dt.strftime(f"%Y-%m-%d %H:%M:%S{tz_offset} (%A), {tz_name}")
     hist = user_contexts[user_id]
-    hist.append(types.Content(role="user", parts=[types.Part.from_text(text=chat_text)]))
+    user_turn = types.Content(role="user", parts=[types.Part.from_text(text=chat_text)])
 
     portal_ctx = await asyncio.to_thread(_get_portal_context_for_user, user_id)
     et_ctx = await asyncio.to_thread(_get_everytime_context_for_user, user_id)
@@ -376,8 +376,11 @@ async def ask_gemini(chat_text: str, user_id: int | None = None) -> str:
         system_instruction=sys_inst + TG_HTML_STYLE_INSTRUCTION,
         temperature=0.7
     )
-    res = await client.aio.models.generate_content(model=MODEL, contents=list(hist), config=cfg)
-    reply = (res.text or "").strip()
+    # Ход пользователя попадает в историю только после успешного ответа, иначе при ошибке API
+    # в контексте остаются «висячие» сообщения без ответа.
+    res = await client.aio.models.generate_content(model=MODEL, contents=[*list(hist), user_turn], config=cfg)
+    reply = (res.text or "").strip() or "Ой, у меня не получилось ответить. Попробуй переформулировать вопрос."
+    hist.append(user_turn)
     hist.append(types.Content(role="model", parts=[types.Part.from_text(text=reply)]))
     return reply
 

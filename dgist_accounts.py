@@ -73,6 +73,10 @@ def load_dgist_account(telegram_user_id: int) -> dict | None:
         db.close()
 
 
+# Совместимое имя: llm.py импортирует get_dgist_creds, чтобы проверить, подключён ли портал
+get_dgist_creds = load_dgist_account
+
+
 def delete_dgist_account(telegram_user_id: int) -> None:
     _ensure_tables()
     db = SessionLocal()
@@ -82,7 +86,13 @@ def delete_dgist_account(telegram_user_id: int) -> None:
             db.delete(acc)
         st = db.query(models.DgistSessionState).filter_by(telegram_user_id=telegram_user_id).first()
         if st:
-            db.delete(st)
+            if st.group_target_json:
+                # В этой строке хранится и привязка группы/топика — не теряем её, чистим только сессию
+                st.session_cookie = None
+                st.storage_state_json = None
+                st.seen_ids_json = None
+            else:
+                db.delete(st)
         db.commit()
     except Exception as e:
         db.rollback()

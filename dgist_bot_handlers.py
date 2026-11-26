@@ -216,12 +216,20 @@ def register_dgist_handlers(client, user_states: dict):
     @client.on(events.NewMessage(pattern=r'^/cancel(@\w+)?(\s|$)'))
     async def cancel_flow(e):
         user_states.pop(e.sender_id, None)
+        cancelled_job = None
         try:
             from event_registration import cancel_active_registration_for_user
-            await asyncio.to_thread(cancel_active_registration_for_user, e.sender_id)
-        except Exception:
-            pass
-        await e.reply("Ок, отменил текущий диалог.")
+            cancelled_job = await asyncio.to_thread(cancel_active_registration_for_user, e.sender_id)
+        except Exception as err:
+            print(f"[cancel] Не удалось отменить активную заявку: {err}")
+        await e.reply("Ок, отменила текущий диалог.")
+        if cancelled_job:
+            # Запускаем следующую заявку из очереди, иначе она простоит до следующей проверки портала
+            try:
+                from event_registration import _advance_user_queue
+                await _advance_user_queue(e.client, e.sender_id, user_states)
+            except Exception as err:
+                print(f"[cancel] Не удалось запустить следующую заявку из очереди: {err}")
 
     @client.on(events.NewMessage(pattern=r'^/checkportal(@\w+)?(\s|$)'))
     async def check_portal(e):
@@ -302,31 +310,10 @@ async def _check_user_portal(uid: int, account: dict) -> dict:
 
 def _result_has_session_error(res: dict) -> bool:
     if not isinstance(res, dict): return True
-    err = str(res.get("error", "")).lower()
+    err = str(res.get("error") or "").lower()
     if not err or any(m in err for m in ("timed out", "timeout", "connectionerror", "connection refused")):
         return False
     return any(m in err for m in ("сессия", "session", "cookie", "login.html", "login.do", "isign.dgist.ac.kr"))
-
-def _format_new_posts_messages(res: dict) -> list[str]:
-    if not res: return ["❌ Монитор вернул пустой результат."]
-    if res.get("error"): return [f"❌ {res['error']}"]
-    posts = list(res.get("new_important", [])) + list(res.get("new_minor", []))
-    if not posts: return ["✅ Новых объявлений DGIST нет."]
-
-    msgs, cur, cur_len = [], ["🔔 **Новые объявления DGIST:**\n"], 0
-    for p in posts:
-        em = "🔴" if p.get("important") else "📢"
-        block = f"{em} [{p.get('category','DGIST')}]\n**{p.get('title','Без названия')}**"
-        if p.get("date"): block += f"\n📅 {p['date']}"
-        if p.get("summary"): block += f"\n{p['summary']}"
-        block += "\n"
-        if cur_len + len(block) > 3800:
-            msgs.append("\n".join(cur).strip())
-            cur, cur_len = [block], len(block)
-        else:
-            cur.append(block); cur_len += len(block)
-    if cur: msgs.append("\n".join(cur).strip())
-    return msgs
 
 async def _auto_monitor_loop(client):
     await asyncio.sleep(10)
@@ -385,7 +372,7 @@ def _run_login_subprocess(uid: int, account: dict):
         "CLI_EMAIL_APP_PASSWORD": str(account.get("email_app_password") or ""),
         "CLI_EMAIL_IMAP_HOST": str(account.get("email_imap_host") or "imap.gmail.com"),
     })
-    proc = subprocess.run([sys.executable, script, str(uid)], env=env, capture_output=True, text=True, timeout=180)
+    proc = subprocess.run([sys.executable, script, str(uid)], env=env, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"Логин не удался: {tail[-400:]}")
@@ -395,7 +382,9 @@ async def handle_dgist_conversation_step(event, uid: int, state, user_states: di
         return False
     txt = (event.text or "").strip()
     if state == "waiting_for_dgist_username":
-        if not txt: return await event.reply("Логин не может быть пустым.")
+        if not txt:
+            await event.reply("Логин не может быть пустым.")
+            return True
         user_states[uid] = ("waiting_for_dgist_password", txt)
         await event.reply("🎓 **Подключение DGIST** (2/4)\nВведи пароль от портала (сообщение удалю):")
         return True
@@ -403,13 +392,17 @@ async def handle_dgist_conversation_step(event, uid: int, state, user_states: di
     if isinstance(state, tuple) and state[0] == "waiting_for_dgist_password":
         try: await event.delete()
         except Exception: pass
-        if not txt: return await event.reply("Пароль не может быть пустым.")
+        if not txt:
+            await event.reply("Пароль не может быть пустым.")
+            return True
         user_states[uid] = ("waiting_for_dgist_email", state[1], txt)
         await event.reply("🎓 **Подключение DGIST** (3/4)\nВведи email, куда приходит 2FA код:")
         return True
 
     if isinstance(state, tuple) and state[0] == "waiting_for_dgist_email":
-        if "@" not in txt: return await event.reply("Это не похоже на email. Попробуй ещё раз:")
+        if "@" not in txt:
+            await event.reply("Это не похоже на email. Попробуй ещё раз:")
+            return True
         user_states[uid] = ("waiting_for_dgist_email_app_password", state[1], state[2], txt)
         await event.reply("🎓 **Подключение DGIST** (4/4)\nВведи App Password от почты (сообщение удалю):")
         return True
@@ -418,7 +411,9 @@ async def handle_dgist_conversation_step(event, uid: int, state, user_states: di
         _, u, p, em = state
         try: await event.delete()
         except Exception: pass
-        if not txt: return await event.reply("App password не может быть пустым.")
+        if not txt:
+            await event.reply("App Password не может быть пустым.")
+            return True
         try:
             await asyncio.to_thread(save_dgist_account, uid, u, p, em, txt)
             user_states.pop(uid, None)

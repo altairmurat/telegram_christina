@@ -126,7 +126,7 @@ def format_single_et_post(art: dict) -> str:
     comments_ru = art.get("comments_ru") or []
 
     lines = [
-        f"🇰🇷 **Пост с DGIST Everytime**",
+        "🇰🇷 **Пост с DGIST Everytime**",
         f"🔗 {art.get('url', '')}",
         f"🕒 {art.get('created_at', '')}  |  👍 {art.get('likes', 0)}  |  💬 {art.get('comments_count', 0)}\n",
         f"🇷🇺 **Заголовок (перевод):** **{title_ru}**",
@@ -157,13 +157,16 @@ async def run_everytime_command(event, mode: str = "keywords", custom_query: str
         if mode == "custom" and custom_query
         else ("всю свежую ленту" if mode == "all" else "по ключевым словам (foreigner / 외국인 / 201 / 기숙사 / dormitory и др.)")
     )
-    status_msg = await event.reply(f"🔄 Паршу DGIST Everytime ({mode_label}) и перевожу слово в слово через Gemini...")
+    status_msg = await event.reply(f"🔄 Загружаю DGIST Everytime ({mode_label}) и перевожу слово в слово через Gemini...")
 
     # Если фоновый поток прямо сейчас уже обновляет ленту, дождёмся его завершения (до 25 сек)
     wait_ticks = 0
     while uid in _active_et_checks and wait_ticks < 25:
         await asyncio.sleep(1)
         wait_ticks += 1
+    if uid in _active_et_checks:
+        await status_msg.edit("⏳ Лента Everytime уже обновляется, попробуй ещё раз через минуту.")
+        return
 
     _active_et_checks.add(uid)
     try:
@@ -380,6 +383,10 @@ def register_everytime_handlers(client, user_states: dict):
 
         if subaction == "mode":
             target_mode = val if val in ("keywords", "all") else "keywords"
+            if uid in _active_et_checks:
+                await event.answer("⏳ Лента уже обновляется, подожди немного...", alert=True)
+                return
+            _active_et_checks.add(uid)
             await event.answer("Загружаю и перевожу посты...")
             try:
                 await event.edit("🔄 Переключаю режим и перевожу свежие посты с Everytime...", buttons=None)
@@ -401,7 +408,10 @@ def register_everytime_handlers(client, user_states: dict):
                 await event.edit(text, buttons=buttons, link_preview=False)
             except Exception as ex:
                 await event.edit(f"❌ Ошибка при загрузке Everytime: {ex}")
+            finally:
+                _active_et_checks.discard(uid)
             return
+        await event.answer()
 
     if _et_auto_task is None or _et_auto_task.done():
         _et_auto_task = asyncio.create_task(_auto_everytime_loop(client))

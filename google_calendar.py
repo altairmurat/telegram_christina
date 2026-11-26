@@ -1,4 +1,3 @@
-import os
 import asyncio
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -6,36 +5,45 @@ from googleapiclient.discovery import build
 from database import SessionLocal
 import models
 from timezone_helper import get_user_timezone, DEFAULT_TIMEZONE
-DEFAULT_TZ_OFFSET = "+09:00"
 
-def _ensure_rfc3339(dt_str: str, tz_offset: str = DEFAULT_TZ_OFFSET) -> str:
-    """Обеспечивает формат даты RFC3339 с часовым поясом."""
-    if not dt_str:
-        return ""
-    s = dt_str.strip()
-    # Если уже есть таймзона (+, -, Z)
-    if "+" in s[10:] or "-" in s[10:] or s.endswith("Z"):
-        return s
-    return f"{s}{tz_offset}"
 
-def _parse_to_utc(dt_str: str) -> datetime | None:
-    """Парсит строку даты в UTC datetime для точного планирования напоминания."""
+def _get_tz(tz_name: str | None) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name or DEFAULT_TIMEZONE)
+    except Exception:
+        return ZoneInfo(DEFAULT_TIMEZONE)
+
+
+def _to_aware(dt_str: str, tz_name: str | None = DEFAULT_TIMEZONE) -> datetime | None:
+    """Парсит ISO-строку; если часовой пояс не указан — считает время локальным для tz_name."""
     if not dt_str:
         return None
     s = dt_str.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"  # fromisoformat в Python 3.10 не понимает суффикс Z
     try:
-        # Убираем секунды и миллисекунды для гибкости, если есть
-        # Заменяем +09:00 на +0900 для strptime если нужно, или используем fromisoformat
         dt = datetime.fromisoformat(s)
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    except Exception:
+    except ValueError:
         try:
-            # Fallback для YYYY-MM-DDTHH:MM:SS
-            naive = datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")
-            # По умолчанию считаем, что это Asia/Seoul (UTC+9)
-            return naive - timedelta(hours=9)
-        except Exception:
+            dt = datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
             return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_get_tz(tz_name))
+    return dt
+
+
+def _ensure_rfc3339(dt_str: str, tz_name: str | None = DEFAULT_TIMEZONE) -> str:
+    """Обеспечивает формат даты RFC3339 с часовым поясом (смещение берётся из tz_name, если его нет в строке)."""
+    dt = _to_aware(dt_str, tz_name)
+    return dt.isoformat() if dt else (dt_str or "").strip()
+
+
+def _parse_to_utc(dt_str: str, tz_name: str | None = DEFAULT_TIMEZONE) -> datetime | None:
+    """Парсит строку даты в naive UTC datetime для точного планирования напоминания."""
+    dt = _to_aware(dt_str, tz_name)
+    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt else None
+
 
 def build_calendar_service(creds):
     """Создает Google Calendar API сервис из учетных данных."""
@@ -54,15 +62,12 @@ def create_calendar_event(
     """Создает событие в Google Календаре пользователя с гибкими напоминаниями."""
     service = build_calendar_service(creds)
     
-    start_rfc = _ensure_rfc3339(start_iso)
-    if not end_iso:
-        st_dt = _parse_to_utc(start_rfc)
-        if st_dt:
-            end_rfc = _ensure_rfc3339((st_dt + timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M:%S"))
-        else:
-            end_rfc = start_rfc
-    else:
-        end_rfc = _ensure_rfc3339(end_iso)
+    start_rfc = _ensure_rfc3339(start_iso, tz_name)
+    end_rfc = _ensure_rfc3339(end_iso, tz_name) if end_iso else ""
+    if not end_rfc:
+        # Конец не указан — событие длительностью 1 час
+        st_dt = _to_aware(start_iso, tz_name)
+        end_rfc = (st_dt + timedelta(hours=1)).isoformat() if st_dt else start_rfc
 
     priority_label = "🔥 Высокий (Очень важно)" if is_important else "Обычный"
     full_desc = (description or "").strip()
@@ -109,8 +114,8 @@ def list_calendar_events(
 ) -> list[dict]:
     """Возвращает список ближайших событий из Google Календаря."""
     service = build_calendar_service(creds)
-    now_utc = datetime.utcnow().isoformat() + "Z"
-    t_min = _ensure_rfc3339(time_min_iso) if time_min_iso else now_utc
+    now_utc = datetime.now(timezone.utc).isoformat()
+    t_min = _ensure_rfc3339(time_min_iso, tz_name) if time_min_iso else now_utc
 
     kwargs = {
         "calendarId": "primary",
@@ -120,7 +125,7 @@ def list_calendar_events(
         "orderBy": "startTime"
     }
     if time_max_iso:
-        kwargs["timeMax"] = _ensure_rfc3339(time_max_iso)
+        kwargs["timeMax"] = _ensure_rfc3339(time_max_iso, tz_name)
 
     res = service.events().list(**kwargs).execute()
     items = res.get("items", [])
@@ -150,8 +155,10 @@ def schedule_telegram_reminder(
     tz_name: str = None
 ):
     """Планирует отправку прямого напоминания в Telegram за N минут до события."""
-    utc_start = _parse_to_utc(_ensure_rfc3339(start_iso))
+    tz_str = tz_name or get_user_timezone(telegram_user_id)
+    utc_start = _parse_to_utc(start_iso, tz_str)
     if not utc_start:
+        print(f"Cannot schedule Telegram reminder: unparseable start time {start_iso!r}")
         return
 
     remind_at = utc_start - timedelta(minutes=minutes_before)
@@ -165,12 +172,7 @@ def schedule_telegram_reminder(
 
     try:
         # Форматируем красивую дату для текста напоминания (по местному часовому поясу пользователя)
-        tz_str = tz_name or get_user_timezone(telegram_user_id)
-        try:
-            user_tz = ZoneInfo(tz_str)
-        except Exception:
-            user_tz = ZoneInfo("Asia/Seoul")
-        local_time = utc_start.replace(tzinfo=timezone.utc).astimezone(user_tz)
+        local_time = utc_start.replace(tzinfo=timezone.utc).astimezone(_get_tz(tz_str))
         time_str = local_time.strftime("%d.%m в %H:%M")
 
         with SessionLocal() as db:

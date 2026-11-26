@@ -1,8 +1,8 @@
-import os, io, asyncio, base64, hashlib, secrets, json, re, urllib.parse, datetime
+import os, io, asyncio, base64, hashlib, hmac, html, secrets, json, re, time, urllib.parse, datetime
 from collections import defaultdict
 from email.message import EmailMessage
-from fastapi import FastAPI, Request as FastAPIRequest
-from fastapi.responses import RedirectResponse, HTMLResponse, JSONResponse
+from fastapi import FastAPI, Header, HTTPException, Request as FastAPIRequest
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
@@ -17,7 +17,7 @@ import models
 from llm import (
     ask_gemini, transcribe_voice, process_telegram_images, process_pdf_document,
     parse_user_intent, generate_email_text, generate_pdf_from_prompt,
-    answer_with_group_context, prepare_video_prompt_en, detect_photo_video_intent,
+    answer_with_group_context, detect_photo_video_intent,
     moderate_and_prepare_video_prompt
 )
 from dgist_bot_handlers import (
@@ -34,24 +34,24 @@ from everytime_bot_handlers import (
 )
 from group_memory import (
     record_group_message, search_group_messages, list_known_topics,
-    format_messages_for_prompt, get_default_chat_id, get_accessible_chat_ids_for_event
+    format_messages_for_prompt, get_accessible_chat_ids_for_event
 )
 from google_calendar import (
     create_calendar_event, list_calendar_events, schedule_telegram_reminder,
     run_reminder_worker
 )
 from timezone_helper import (
-    get_user_timezone, set_user_timezone, get_user_now,
+    set_user_timezone, get_user_now,
     sync_google_calendar_timezone, resolve_timezone_name
 )
-from tg_formatter import safe_reply, safe_reply_human_streamed, safe_reply_streamed, safe_edit_message, safe_send_message, format_tg_html
+from tg_formatter import safe_reply, safe_edit_message
 from tts_helper import send_response_smart
 from fal_video import (
     is_owner, is_video_admin, add_video_admins, remove_video_admins,
     list_video_admins, check_video_quota, record_video_generation,
     mark_generation_started, mark_generation_finished, _generate_video_fal_sync,
     check_hard_safety_filter, VIDEO_MODELS, DEFAULT_MODEL_KEY, DEFAULT_DURATION_SEC,
-    get_admin_prefs, set_admin_prefs, extract_hints_from_text
+    set_admin_prefs, extract_hints_from_text
 )
 from agy_self_improve import execute_self_improvement_sync, rollback_github_branch
 from instaswipe_handlers import (
@@ -66,15 +66,25 @@ app.include_router(instaswipe_router)
 client = TelegramClient('session_bot_korean', API_ID, API_HASH)
 
 user_states, draft_cache, text_cache, pkce_store, video_job_cache = {}, {}, {}, {}, {}
+BOT_USERNAME = ""  # заполняется в startup_event после client.start()
 pending_photos, pending_captions, photo_tasks = defaultdict(list), {}, {}
 pending_pdfs: dict[int, dict] = {}
 
+# (chat_id получателя, message_id отправленного сообщения) -> sender_id автора /sendShak.
+# ID сообщений уникальны только в пределах чата, поэтому ищем строго по паре (chat_id, message_id).
 shak_cache: dict[tuple[int, int], int] = {}
-shak_msg_cache: dict[int, int] = {}
+
+# Ссылки на фоновые задачи, чтобы сборщик мусора не уничтожил их до завершения
+_background_tasks: set[asyncio.Task] = set()
+
+def spawn_background(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
 
 def record_shak_message(sender_id: int, recipient_chat_id: int, message_id: int):
     shak_cache[(recipient_chat_id, message_id)] = sender_id
-    shak_msg_cache[message_id] = sender_id
     try:
         with SessionLocal() as db:
             db.add(models.ShakRelay(
@@ -90,8 +100,6 @@ def record_shak_message(sender_id: int, recipient_chat_id: int, message_id: int)
 def find_shak_sender(recipient_chat_id: int, message_id: int) -> int | None:
     if (recipient_chat_id, message_id) in shak_cache:
         return shak_cache[(recipient_chat_id, message_id)]
-    if message_id in shak_msg_cache:
-        return shak_msg_cache[message_id]
     try:
         with SessionLocal() as db:
             row = db.query(models.ShakRelay).filter_by(
@@ -100,30 +108,25 @@ def find_shak_sender(recipient_chat_id: int, message_id: int) -> int | None:
             ).first()
             if row:
                 shak_cache[(recipient_chat_id, message_id)] = row.sender_id
-                shak_msg_cache[message_id] = row.sender_id
                 return row.sender_id
-            row_by_msg = db.query(models.ShakRelay).filter_by(
-                message_id=message_id
-            ).first()
-            if row_by_msg:
-                shak_cache[(recipient_chat_id, message_id)] = row_by_msg.sender_id
-                shak_msg_cache[message_id] = row_by_msg.sender_id
-                return row_by_msg.sender_id
     except Exception as ex:
         print(f"Error finding ShakRelay: {ex}")
     return None
 
+def find_recent_shak_sender_for_chat(chat_id: int) -> int | None:
+    """Последний отправитель /sendShak, написавший именно в этот чат (только из кэша текущего процесса)."""
+    owner = None
+    for (cid, _mid), sid in shak_cache.items():
+        if cid == chat_id:
+            owner = sid
+    return owner
+
 def clear_shak_tracking_for_chat(chat_id: int):
-    keys_to_del = [k for k in list(shak_cache.keys()) if k[0] == chat_id]
-    for k in keys_to_del:
+    for k in [k for k in list(shak_cache.keys()) if k[0] == chat_id]:
         shak_cache.pop(k, None)
-        shak_msg_cache.pop(k[1], None)
     try:
         with SessionLocal() as db:
-            rows = db.query(models.ShakRelay).filter_by(recipient_chat_id=chat_id).all()
-            for r in rows:
-                shak_msg_cache.pop(r.message_id, None)
-                db.delete(r)
+            db.query(models.ShakRelay).filter_by(recipient_chat_id=chat_id).delete(synchronize_session=False)
             db.commit()
     except Exception as ex:
         print(f"Error clearing ShakRelay for chat {chat_id}: {ex}")
@@ -158,8 +161,11 @@ def build_auth_url(user_id: int) -> str:
     flow = Flow.from_client_config(CLIENT_CONFIG, scopes=SCOPES, redirect_uri=REDIRECT_URI)
     ver = base64.urlsafe_b64encode(secrets.token_bytes(64)).rstrip(b"=").decode()
     chal = base64.urlsafe_b64encode(hashlib.sha256(ver.encode()).digest()).rstrip(b"=").decode()
-    pkce_store[user_id] = ver
-    url, _ = flow.authorization_url(access_type="offline", prompt="consent", state=str(user_id),
+    # state = "<user_id>:<одноразовый nonce>": callback принимает только состояния, выданные ботом,
+    # а несколько выданных ссылок не перетирают друг другу PKCE-verifier.
+    state = f"{user_id}:{secrets.token_urlsafe(16)}"
+    pkce_store[state] = ver
+    url, _ = flow.authorization_url(access_type="offline", prompt="consent", state=state,
                                     code_challenge=chal, code_challenge_method="S256")
     return url
 
@@ -199,26 +205,26 @@ def get_gmail_client_for(user_id: int):
     creds = load_user_creds(user_id)
     return build("gmail", "v1", credentials=creds) if creds else None
 
-@app.get("/gmail/connect/{user_id}")
-async def gmail_connect(user_id: int):
-    delete_user_token(user_id)
-    return RedirectResponse(build_auth_url(user_id))
-
 @app.get("/gmail/callback")
 async def gmail_callback(request: FastAPIRequest):
     try:
-        user_id = int(request.query_params.get("state"))
+        state = request.query_params.get("state") or ""
+        code_verifier = pkce_store.pop(state, None)
+        if not code_verifier or not request.query_params.get("code"):
+            return HTMLResponse("<h2>Ссылка авторизации устарела или недействительна. Запроси новую в боте через /connectgoogle.</h2>", status_code=400)
+        user_id = int(state.split(":", 1)[0])
         flow = Flow.from_client_config(CLIENT_CONFIG, scopes=SCOPES, redirect_uri=REDIRECT_URI)
-        flow.code_verifier = pkce_store.pop(user_id, None)
-        flow.fetch_token(code=request.query_params.get("code"))
-        save_user_token(user_id, flow.credentials)
+        flow.code_verifier = code_verifier
+        await asyncio.to_thread(flow.fetch_token, code=request.query_params.get("code"))
+        await asyncio.to_thread(save_user_token, user_id, flow.credentials)
         detected_tz = await asyncio.to_thread(sync_google_calendar_timezone, user_id, flow.credentials)
         tz_note = f"\n🌍 Часовой пояс календаря: **{detected_tz}** (настрой в любой момент через /tz)" if detected_tz else ""
         try: await client.send_message(user_id, f"✅ Google аккаунт (Календарь и Gmail) успешно подключён!{tz_note}\nМожешь просить меня записывать планы в календарь, напоминать о делах и писать письма.")
         except Exception: pass
         return HTMLResponse("<h2>Готово! Закрой эту вкладку и вернись в Telegram.</h2>")
     except Exception as e:
-        return HTMLResponse(f"<h2>Ошибка: {e}</h2>", status_code=500)
+        print(f"Gmail OAuth callback error: {e}")
+        return HTMLResponse(f"<h2>Ошибка: {html.escape(str(e))}</h2>", status_code=500)
 
 def find_email_in_history(gmail, name: str) -> str | None:
     if not name or not name.strip(): return None
@@ -467,6 +473,46 @@ async def handle_video_generation(
     except Exception as ex:
         await status.edit(f"❌ Не удалось сгенерировать видео: {ex}")
 
+def _is_calendar_api_disabled_error(err_str: str) -> bool:
+    return "disabled" in err_str or "not been used in project" in err_str or "accessnotconfigured" in err_str
+
+CALENDAR_API_DISABLED_TEXT = (
+    "❌ **Google Calendar API не включён в твоём Google Cloud!**\n\n"
+    "Перейди по ссылке и нажми кнопку **«Включить» (Enable)**:\n"
+    "👉 https://console.cloud.google.com/apis/library/calendar-json.googleapis.com\n\n"
+)
+
+async def show_calendar_events(event, user_id: int, creds):
+    """Выводит ближайшие события Google Календаря (общая логика для /calendar и запроса «что у меня по планам?»)."""
+    status_list = await event.reply("📅 Загружаю события из Google Календаря...")
+    try:
+        events_list = await asyncio.to_thread(list_calendar_events, creds, 10)
+        if not events_list:
+            await status_list.edit("📅 На ближайшее время событий в твоём Google Календаре не найдено.")
+            return
+        lines = ["📅 **Твои ближайшие планы в Google Календаре:**\n"]
+        for idx, ev in enumerate(events_list, 1):
+            badge = "🔥 [Важно] " if ev.get("is_important") else ""
+            st = ev.get("start") or ""
+            if "T" in st:
+                d_part, t_part = st.split("T", 1)
+                st_clean = f"{d_part[5:]} в {t_part[:5]}"
+            else:
+                st_clean = st
+            lines.append(f"{idx}. {badge}**{ev.get('summary') or 'Без названия'}** — {st_clean}")
+            if ev.get("link"):
+                lines.append(f"   🔗 [Открыть]({ev['link']})")
+        await status_list.edit("\n".join(lines), link_preview=False)
+    except Exception as ex:
+        err_str = str(ex).lower()
+        if _is_calendar_api_disabled_error(err_str):
+            await status_list.edit(CALENDAR_API_DISABLED_TEXT + "После включения просто нажми /calendar снова (переподключать не нужно)!")
+        elif "insufficient" in err_str or "invalid_grant" in err_str:
+            await asyncio.to_thread(delete_user_token, user_id)
+            await status_list.edit(f"⚠️ Нужно обновить доступ к Google Календарю: {build_auth_url(user_id)}")
+        else:
+            await status_list.edit(f"❌ Ошибка получения событий: {ex}")
+
 async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
     if await handle_everytime_url_in_message(event, text):
         return True
@@ -516,7 +562,8 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
             )
             return True
 
-        msgs = search_group_messages(
+        msgs = await asyncio.to_thread(
+            search_group_messages,
             query=intent.group_search_query or text,
             topic_name=intent.group_topic_name,
             chat_id=allowed_cids,
@@ -524,10 +571,10 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
         )
         if not msgs and intent.group_topic_name:
             # Если по конкретному названию не нашлось, берем последние сообщения только из доступных пользователю групп
-            msgs = search_group_messages(chat_id=allowed_cids, limit=25)
+            msgs = await asyncio.to_thread(search_group_messages, chat_id=allowed_cids, limit=25)
 
         if not msgs:
-            known = list_known_topics(allowed_cids)
+            known = await asyncio.to_thread(list_known_topics, allowed_cids)
             if not known:
                 await event.reply(
                     "🔍 Я пока не сохранила сообщений из доступных тебе групп."
@@ -551,7 +598,7 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
             pdf_prompt = text
             if "групп" in text.lower() or "топик" in text.lower() or intent.group_topic_name:
                 allowed_cids = await get_accessible_chat_ids_for_event(client, event)
-                msgs = search_group_messages(topic_name=intent.group_topic_name, chat_id=allowed_cids, limit=20) if allowed_cids else []
+                msgs = await asyncio.to_thread(search_group_messages, topic_name=intent.group_topic_name, chat_id=allowed_cids, limit=20) if allowed_cids else []
                 if msgs:
                     pdf_prompt += f"\n\nДанные из сообщений группы:\n{format_messages_for_prompt(msgs)}"
             pdf_bytes = await generate_pdf_from_prompt(pdf_prompt, user_id=user_id)
@@ -574,39 +621,7 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
             return True
 
         if intent.calendar_action == "list":
-            status_list = await event.reply("📅 Загружаю события из Google Календаря...")
-            try:
-                events_list = await asyncio.to_thread(list_calendar_events, creds, 10)
-                if not events_list:
-                    await status_list.edit("📅 На ближайшее время событий в Google Календаре не найдено.")
-                    return True
-                lines = ["📅 **Ближайшие планы в Google Календаре:**\n"]
-                for idx, ev in enumerate(events_list, 1):
-                    badge = "🔥 [Важно] " if ev.get("is_important") else ""
-                    st = ev.get("start") or ""
-                    if "T" in st:
-                        d_part, t_part = st.split("T", 1)
-                        st_clean = f"{d_part[5:]} в {t_part[:5]}"
-                    else:
-                        st_clean = st
-                    lines.append(f"{idx}. {badge}**{ev['summary']}** — {st_clean}")
-                    if ev.get("link"):
-                        lines.append(f"   🔗 [Открыть]({ev['link']})")
-                await status_list.edit("\n".join(lines), link_preview=False)
-            except Exception as ex:
-                err_str = str(ex).lower()
-                if "disabled" in err_str or "not been used in project" in err_str or "accessnotconfigured" in err_str:
-                    await status_list.edit(
-                        "❌ **Google Calendar API не включён в твоём Google Cloud!**\n\n"
-                        "Перейди по ссылке и нажми кнопку **«Включить» (Enable)**:\n"
-                        "👉 https://console.cloud.google.com/apis/library/calendar-json.googleapis.com\n\n"
-                        "После включения просто нажми /calendar снова (переподключать не нужно)!"
-                    )
-                elif "insufficient" in err_str or "invalid_grant" in err_str:
-                    delete_user_token(user_id)
-                    await status_list.edit(f"⚠️ Нужно обновить доступ к Google Календарю: {build_auth_url(user_id)}")
-                else:
-                    await status_list.edit(f"❌ Ошибка получения событий: {ex}")
+            await show_calendar_events(event, user_id, creds)
             return True
 
         # calendar_action == "create"
@@ -646,7 +661,8 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
             event_link = created_event.get("htmlLink", "")
 
             # Планируем прямое напоминание в Telegram
-            schedule_telegram_reminder(
+            await asyncio.to_thread(
+                schedule_telegram_reminder,
                 telegram_user_id=user_id,
                 title=summary,
                 start_iso=start_iso,
@@ -681,12 +697,10 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
             await status_msg.edit(resp_text, buttons=btns if btns else None, link_preview=False)
         except Exception as ex:
             err_str = str(ex).lower()
-            if "disabled" in err_str or "not been used in project" in err_str or "accessnotconfigured" in err_str:
+            if _is_calendar_api_disabled_error(err_str):
                 await status_msg.edit(
-                    "❌ **Google Calendar API не включён в твоём Google Cloud!**\n\n"
-                    "Перейди по ссылке и нажми синюю кнопку **«Включить» (Enable)**:\n"
-                    "👉 https://console.cloud.google.com/apis/library/calendar-json.googleapis.com\n\n"
-                    "После включения просто напиши мне свои планы ещё раз (аккаунт заново подключать не нужно)!"
+                    CALENDAR_API_DISABLED_TEXT
+                    + "После включения просто напиши мне свои планы ещё раз (аккаунт заново подключать не нужно)!"
                 )
             elif "insufficient" in err_str or "invalid_grant" in err_str:
                 delete_user_token(user_id)
@@ -704,7 +718,7 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
         topic_text = intent.topic
         if "групп" in text.lower() or "топик" in text.lower() or intent.group_topic_name:
             allowed_cids = await get_accessible_chat_ids_for_event(client, event)
-            msgs = search_group_messages(topic_name=intent.group_topic_name, chat_id=allowed_cids, limit=15) if allowed_cids else []
+            msgs = await asyncio.to_thread(search_group_messages, topic_name=intent.group_topic_name, chat_id=allowed_cids, limit=15) if allowed_cids else []
             if msgs:
                 topic_text += f"\n\nДанные из группы:\n{format_messages_for_prompt(msgs)}"
         # Сначала ищем прямой email прямо в тексте запроса или в структурированном выводе Gemini
@@ -750,7 +764,7 @@ async def on_callback(event):
     # Выбор часового пояса
     if action == "settz":
         target_tz = arg1
-        set_user_timezone(event.sender_id, target_tz)
+        await asyncio.to_thread(set_user_timezone, event.sender_id, target_tz)
         panel_txt, panel_btns = format_timezone_panel(event.sender_id)
         try:
             await event.edit(f"✅ **Часовой пояс успешно сохранён!**\n\n{panel_txt}", buttons=panel_btns)
@@ -868,13 +882,16 @@ async def on_callback(event):
         return
     draft_id = arg1
     msg_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else (event.message_id or 0)
-    uid = draft_cache.get(draft_id) or event.sender_id
+    owner_id = draft_cache.get(draft_id)
+    if owner_id is not None and owner_id != event.sender_id:
+        return await event.answer("⛔ Это не твой черновик.", alert=True)
+    uid = event.sender_id
     if action == "edit":
         user_states[uid] = ("waiting_for_draft_text", draft_id, msg_id)
         return await event.respond("✏️ Пришли новый текст для этого письма (или напиши /cancel):")
     gmail = await asyncio.to_thread(get_gmail_client_for, uid) if uid else None
     if not gmail:
-        return await event.edit(f"❌ Gmail не подключён. Авторизуйся: {build_auth_url(event.sender_id)}")
+        return await event.edit(f"❌ Gmail не подключён. Авторизуйся: {build_auth_url(uid)}")
     try:
         if action == "send":
             await asyncio.to_thread(gmail.users().drafts().send(userId="me", body={"id": draft_id}).execute)
@@ -898,14 +915,19 @@ async def startup_event():
     register_instaswipe_handlers(client, user_states)
     register_everytime_handlers(client, user_states)
     await client.start(bot_token=BOT_TOKEN)
-    asyncio.create_task(run_reminder_worker(client))
+    global BOT_USERNAME
+    try:
+        me = await client.get_me()
+        BOT_USERNAME = (getattr(me, "username", "") or "").lower()
+    except Exception as e:
+        print(f"get_me error: {e}")
+    spawn_background(run_reminder_worker(client))
     try:
         await client(functions.bots.SetBotCommandsRequest(
             scope=types.BotCommandScopeDefault(),
             lang_code="",
             commands=[
                 types.BotCommand("help", "Все возможности и команды"),
-                types.BotCommand("insta", "InstaSwipe: кто не подписан в ответ в Instagram (Mini App)"),
                 types.BotCommand("dinner", "Найти лекции с бесплатным ужином и подать заявку"),
                 types.BotCommand("register", "Автозаполнение формы Google Forms или поста DGIST"),
                 types.BotCommand("myprofile", "Мои данные для автозаполнения форм"),
@@ -927,7 +949,7 @@ async def startup_event():
         ))
     except Exception as e:
         print(f"Set commands error: {e}")
-    asyncio.create_task(client.run_until_disconnected())
+    spawn_background(client.run_until_disconnected())
 
 @app.on_event("shutdown")
 async def shutdown_event():
@@ -942,33 +964,81 @@ def save_communication(username, usermessage):
         db.commit()
 
 class EditDraftModel(BaseModel):
-    chat_id: int; message_id: int; draft_id: str; new_text: str
+    message_id: int = 0
+    draft_id: str
+    new_text: str
+
+def verify_webapp_init_data(init_data: str | None, max_age_sec: int = 24 * 3600) -> int | None:
+    """Строго проверяет подпись Telegram.WebApp.initData (HMAC от BOT_TOKEN) и возвращает user_id или None."""
+    if not init_data or not BOT_TOKEN:
+        return None
+    parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+    received_hash = parsed.pop("hash", None)
+    if not received_hash:
+        return None
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+    calculated = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calculated, received_hash):
+        return None
+    try:
+        if max_age_sec and time.time() - int(parsed.get("auth_date") or 0) > max_age_sec:
+            return None
+        return int(json.loads(parsed.get("user") or "{}").get("id") or 0) or None
+    except Exception:
+        return None
+
+def _authorize_draft_access(draft_id: str, init_data: str | None) -> int:
+    """Пускает к черновику только его владельца, подтверждённого подписью Telegram Mini App."""
+    uid = verify_webapp_init_data(init_data)
+    if not uid:
+        raise HTTPException(status_code=401, detail="Invalid Telegram WebApp initData")
+    owner = draft_cache.get(draft_id)
+    if owner is None or int(owner) != uid:
+        raise HTTPException(status_code=403, detail="Draft not found or access denied")
+    return uid
 
 @app.get("/get-text")
-async def get_text(draft_id: str):
+async def get_text(draft_id: str, x_telegram_init_data: str | None = Header(default=None)):
+    _authorize_draft_access(draft_id, x_telegram_init_data)
     return {"text": text_cache.get(draft_id, "Текст не найден или устарел")}
 
-@app.get("/webapp", response_class=HTMLResponse)
-async def get_webapp(draft_id: str = "", message_id: int = 0, user_id: int = 0):
-    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+WEBAPP_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <script src="https://telegram.org/js/telegram-web-app.js"></script><style>
-body{{font-family:sans-serif;margin:0;padding:15px;display:flex;flex-direction:column;height:90vh;background:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000)}}
-textarea{{width:100%;flex-grow:1;padding:10px;border-radius:8px;border:1px solid #ccc;font-size:15px;box-sizing:border-box;resize:none}}
-button{{margin-top:12px;padding:12px;background:#2481cc;color:#fff;border:none;border-radius:8px;font-size:16px;font-weight:bold;cursor:pointer}}
-</style></head><body><h3>Редактирование письма</h3><textarea id="t" placeholder="Загрузка..."></textarea><button id="b">Сохранить</button>
+*{box-sizing:border-box}
+html,body{height:100%}
+body{font-family:-apple-system,system-ui,"Segoe UI",Roboto,sans-serif;margin:0;padding:16px 16px calc(16px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:12px;background:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000)}
+h3{margin:0;font-size:17px;font-weight:600}
+textarea{width:100%;flex:1;min-height:200px;padding:12px;border-radius:12px;border:1px solid var(--tg-theme-hint-color,#ccc);background:var(--tg-theme-secondary-bg-color,#f4f4f5);color:inherit;font:inherit;font-size:15px;line-height:1.45;resize:none;outline:none}
+textarea:focus{border-color:var(--tg-theme-button-color,#2481cc)}
+button{padding:14px;background:var(--tg-theme-button-color,#2481cc);color:var(--tg-theme-button-text-color,#fff);border:none;border-radius:12px;font-size:16px;font-weight:600;cursor:pointer}
+button:disabled{opacity:.6}
+</style></head><body><h3>✏️ Редактирование письма</h3><textarea id="t" placeholder="Загрузка…"></textarea><button id="b">Сохранить</button>
 <script>
 const tg=window.Telegram.WebApp;tg.ready();tg.expand();
-const p=new URLSearchParams(location.search),did=p.get('draft_id')||"",mid=parseInt(p.get('message_id')||"0"),uid=parseInt(p.get('user_id')||"0");
-fetch('/get-text?draft_id='+encodeURIComponent(did)).then(r=>r.json()).then(d=>document.getElementById('t').value=d.text);
-document.getElementById('b').onclick=async()=>{{
-  const ok=(await fetch('/update-draft',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{chat_id:tg.initDataUnsafe.user?.id||uid||0,message_id:mid,draft_id:did,new_text:document.getElementById('t').value}})}})).ok;
-  if(ok)tg.close();else alert('Ошибка сохранения!');
-}};
+const p=new URLSearchParams(location.search),did=p.get('draft_id')||"",mid=parseInt(p.get('message_id')||"0");
+const hdrs={'X-Telegram-Init-Data':tg.initData||''};
+fetch('/get-text?draft_id='+encodeURIComponent(did),{headers:hdrs}).then(r=>{if(!r.ok)throw new Error(r.status);return r.json();})
+  .then(d=>document.getElementById('t').value=d.text)
+  .catch(()=>{document.getElementById('t').placeholder='Не удалось загрузить черновик (открой редактор из Telegram).';});
+document.getElementById('b').onclick=async(e)=>{
+  const b=e.currentTarget;b.disabled=true;b.textContent='Сохраняю…';
+  let ok=false;
+  try{ok=(await fetch('/update-draft',{method:'POST',headers:{...hdrs,'Content-Type':'application/json'},body:JSON.stringify({message_id:mid,draft_id:did,new_text:document.getElementById('t').value})})).ok;}catch(_){}
+  if(ok){tg.close();return;}
+  b.disabled=false;b.textContent='Сохранить';
+  (tg.showAlert?tg.showAlert.bind(tg):alert)('Не удалось сохранить черновик. Попробуй ещё раз.');
+};
 </script></body></html>"""
 
+@app.get("/webapp", response_class=HTMLResponse)
+async def get_webapp():
+    # draft_id / message_id читаются скриптом из query-строки; сервер их в HTML не подставляет (нет XSS)
+    return WEBAPP_HTML
+
 @app.post("/update-draft")
-async def update_draft(data: EditDraftModel):
-    uid = draft_cache.get(data.draft_id) or (data.chat_id if data.chat_id != 0 else 0)
+async def update_draft(data: EditDraftModel, x_telegram_init_data: str | None = Header(default=None)):
+    uid = _authorize_draft_access(data.draft_id, x_telegram_init_data)
     await apply_draft_update(data.draft_id, data.new_text, uid, data.message_id)
     return {"status": "success"}
 
@@ -1042,7 +1112,7 @@ async def version_msg(e):
         else:
             tts_status = "⚠️ Gemini TTS вернул пустой аудиопоток (откат на Edge TTS Svetlana)"
     except Exception as ex:
-        tts_status = f"❌ <b>Ошибка Gemini TTS:</b> <code>{ex}</code>\n⚠️ Работает резервный голос Edge TTS (Svetlana)"
+        tts_status = f"❌ <b>Ошибка Gemini TTS:</b> <code>{html.escape(str(ex))}</code>\n⚠️ Работает резервный голос Edge TTS (Svetlana)"
 
     report = (
         f"🤖 <b>Статус Кристины</b>\n\n"
@@ -1056,7 +1126,7 @@ async def version_msg(e):
 async def testvoice_msg(e):
     remember_group_topic(e)
     msg = await e.reply("🎙 Генерирую тестовое голосовое сообщение...")
-    from tts_helper import generate_gemini_voice_bytes, generate_edge_voice_bytes, PRIMARY_GEMINI_VOICE
+    from tts_helper import generate_gemini_voice_bytes, generate_edge_voice_bytes, PRIMARY_GEMINI_VOICE, GEMINI_TTS_MODEL
     gemini_audio = await generate_gemini_voice_bytes("Привет! Это я, Кристина. Теперь я разговариваю естественным живым голосом без роботизированного тона!")
     if gemini_audio:
         buf = io.BytesIO(gemini_audio)
@@ -1066,7 +1136,7 @@ async def testvoice_msg(e):
             buf,
             voice_note=True,
             reply_to=e.id,
-            caption=f"✨ Голос сгенерирован через Google Gemini 3.8 Flash TTS (голос: {PRIMARY_GEMINI_VOICE})"
+            caption=f"✨ Голос сгенерирован через Google Gemini TTS ({GEMINI_TTS_MODEL}, голос: {PRIMARY_GEMINI_VOICE})"
         )
         try: await msg.delete()
         except Exception: pass
@@ -1093,7 +1163,7 @@ async def show_topics(e):
     if not allowed_cids:
         await e.reply("⛔ У тебя нет доступа к топикам закрытых групп, в которых ты не состоишь.")
         return
-    topics = list_known_topics(allowed_cids)
+    topics = await asyncio.to_thread(list_known_topics, allowed_cids)
     if not topics:
         await e.reply("📭 Я пока ещё не зафиксировала топиков или сообщений в доступных тебе группах.")
         return
@@ -1109,39 +1179,7 @@ async def show_calendar_cmd(e):
     if not creds:
         await e.reply(f"📅 Сначала подключи Google аккаунт:\n{build_auth_url(e.sender_id)}")
         return
-    status_list = await e.reply("📅 Загружаю события из Google Календаря...")
-    try:
-        events_list = await asyncio.to_thread(list_calendar_events, creds, 10)
-        if not events_list:
-            await status_list.edit("📅 На ближайшее время событий в твоем Google Календаре не найдено.")
-            return
-        lines = ["📅 **Твои ближайшие планы в Google Календаре:**\n"]
-        for idx, ev in enumerate(events_list, 1):
-            badge = "🔥 [Важно] " if ev.get("is_important") else ""
-            st = ev.get("start") or ""
-            if "T" in st:
-                d_part, t_part = st.split("T", 1)
-                st_clean = f"{d_part[5:]} в {t_part[:5]}"
-            else:
-                st_clean = st
-            lines.append(f"{idx}. {badge}**{ev['summary']}** — {st_clean}")
-            if ev.get("link"):
-                lines.append(f"   🔗 [Открыть]({ev['link']})")
-        await status_list.edit("\n".join(lines), link_preview=False)
-    except Exception as ex:
-        err_str = str(ex).lower()
-        if "disabled" in err_str or "not been used in project" in err_str or "accessnotconfigured" in err_str:
-            await status_list.edit(
-                "❌ **Google Calendar API не включён в твоём Google Cloud!**\n\n"
-                "Перейди по ссылке и нажми кнопку **«Включить» (Enable)**:\n"
-                "👉 https://console.cloud.google.com/apis/library/calendar-json.googleapis.com\n\n"
-                "После включения просто нажми /calendar снова (переподключать не нужно)!"
-            )
-        elif "insufficient" in err_str or "invalid_grant" in err_str:
-            delete_user_token(e.sender_id)
-            await status_list.edit(f"⚠️ Нужно обновить доступ к Google Календарю: {build_auth_url(e.sender_id)}")
-        else:
-            await status_list.edit(f"❌ Ошибка получения событий: {ex}")
+    await show_calendar_events(e, e.sender_id, creds)
 
 def format_timezone_panel(user_id: int) -> tuple[str, list]:
     now_dt, tz_name, offset_str = get_user_now(user_id)
@@ -1190,7 +1228,7 @@ async def timezone_cmd(e):
                 "Или просто нажми /tz без параметров и выбери кнопкой!"
             )
             return
-        saved = set_user_timezone(uid, resolved)
+        saved = await asyncio.to_thread(set_user_timezone, uid, resolved)
         now_dt, tz_name, offset_str = get_user_now(uid)
         await e.reply(
             f"✅ **Часовой пояс успешно сохранён!**\n\n"
@@ -1205,7 +1243,6 @@ async def timezone_cmd(e):
 
 @client.on(events.NewMessage(pattern=r'^/(connectgoogle|connectcalendar|connectgmail|reconnect)(@\w+)?(\s|$)'))
 async def connect_gmail(e):
-    delete_user_token(e.sender_id)
     await e.reply(f"⚠️ **Подключение Google (Календарь и Gmail)**\n\nАвторизуйся по ссылке:\n{build_auth_url(e.sender_id)}")
 
 @client.on(events.NewMessage(pattern=r'(?i)^/sendShak(@\w+)?(?:\s+([\s\S]*))?$'))
@@ -1331,6 +1368,18 @@ async def antigravity_cmd(e):
             buttons=[[Button.inline("🔌 Выйти из Antigravity", data=b"agyexit:1")]],
         )
 
+async def ask_gemini_with_typing(chat_id: int, text: str, user_id: int) -> str:
+    """ask_gemini со статусом «печатает...»; если статус не удалось показать — просто отвечаем без него (без повторного вызова модели)."""
+    called = False
+    try:
+        async with client.action(chat_id, "typing"):
+            called = True
+            return await ask_gemini(text, user_id=user_id)
+    except Exception:
+        if called:
+            raise
+    return await ask_gemini(text, user_id=user_id)
+
 @client.on(events.MessageEdited)
 async def on_message_edited(event):
     if not event.is_private:
@@ -1357,11 +1406,9 @@ async def necessary_task_handler(event):
             rmsg = await event.get_reply_message()
             if rmsg:
                 target_owner = find_shak_sender(event.chat_id, rmsg.id)
-        if not target_owner and shak_cache:
-            # Если прямой Reply не найден, но пользователь явно отвечает на недавнее письмо в этом же чате
-            recent_owner = list(shak_cache.values())[-1] if shak_cache else None
-            if recent_owner and event.chat_id in [k[0] for k in shak_cache.keys()]:
-                target_owner = recent_owner
+        if not target_owner and event.is_private:
+            # Если прямой Reply не найден, но пользователь в ЛС отвечает на недавнее сообщение, отправленное в этот же чат
+            target_owner = find_recent_shak_sender_for_chat(event.chat_id)
         if target_owner:
             s_name = getattr(sender, "first_name", "") or getattr(sender, "title", "") or "Пользователь"
             uname = f"@{sender.username}" if getattr(sender, "username", None) else f"ID: {uid}"
@@ -1385,7 +1432,7 @@ async def necessary_task_handler(event):
     if not event.is_private:
         raw_l = (event.raw_text or "").lower()
         mentioned = bool(
-            event.mentioned or "@" in raw_l or "кристин" in raw_l
+            event.mentioned or (BOT_USERNAME and f"@{BOT_USERNAME}" in raw_l) or "кристин" in raw_l
             or "christin" in raw_l or "портал" in raw_l or "portal" in raw_l
             or "еверитайм" in raw_l or "эвритайм" in raw_l or "everytime" in raw_l
             or "топик" in raw_l or "групп" in raw_l
@@ -1556,7 +1603,7 @@ async def necessary_task_handler(event):
                     filename=pdf_filename,
                     user_id=uid
                 )
-                await st.edit(ans)
+                await safe_edit_message(st, ans)
             else:
                 pending_pdfs[uid] = {
                     "bytes": pdf_bytes,
@@ -1578,16 +1625,15 @@ async def necessary_task_handler(event):
             txt = await transcribe_voice(vb)
             if txt:
                 if not await try_handle_email_intent(event, uid, txt):
-                    try:
-                        async with client.action(event.chat_id, "typing"):
-                            ans = await ask_gemini(txt, user_id=uid)
-                    except Exception:
-                        ans = await ask_gemini(txt, user_id=uid)
+                    ans = await ask_gemini_with_typing(event.chat_id, txt, uid)
                     await send_response_smart(client, event, ans)
                     await asyncio.to_thread(save_communication, sender.username if sender else None, txt)
             else: await event.reply("Не удалось распознать речь.")
         except Exception as ex: await event.reply(f"Ошибка аудио: {ex}")
-        finally: user_states.pop(uid, None)
+        finally:
+            # Сбрасываем только «старое» состояние; новое (например, ожидание email) оставляем
+            if state is not None and user_states.get(uid) == state:
+                user_states.pop(uid, None)
 
     elif event.photo:
         prev_task = photo_tasks.get(uid)
@@ -1625,7 +1671,7 @@ async def necessary_task_handler(event):
                 user_states[u] = "waiting_for_imageprompt"
                 await ev.reply(f"📸 Получила фото ({len(pending_photos[u])}/10 шт.)! Что с ними сделать?")
 
-        photo_tasks[uid] = asyncio.create_task(_flush_photos())
+        photo_tasks[uid] = spawn_background(_flush_photos())
 
     elif state == "waiting_for_imageprompt" and event.text:
         prev_task = photo_tasks.pop(uid, None)
@@ -1653,11 +1699,7 @@ async def necessary_task_handler(event):
         clean_txt = strip_bot_mentions(event.text) or event.text
         try:
             if not await try_handle_email_intent(event, uid, clean_txt):
-                try:
-                    async with client.action(event.chat_id, "typing"):
-                        ans = await ask_gemini(clean_txt, user_id=uid)
-                except Exception:
-                    ans = await ask_gemini(clean_txt, user_id=uid)
+                ans = await ask_gemini_with_typing(event.chat_id, clean_txt, uid)
                 await send_response_smart(client, event, ans)
                 await asyncio.to_thread(save_communication, sender.username if sender else None, clean_txt)
         except Exception as ex: await event.reply(f"Ошибка: {ex}")

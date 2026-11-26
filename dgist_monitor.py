@@ -77,6 +77,12 @@ def save_seen(seen: dict, path: str = STATE_FILE):
     with open(tmp, "w", encoding="utf-8") as f: json.dump(seen, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 
+MAX_SEEN_IDS_PER_CATEGORY = 300
+
+def _trim_ids(ids) -> list:
+    """Оставляет только самые свежие ID (по числовому значению), чтобы seen_ids не рос бесконечно."""
+    return sorted(ids, key=lambda x: int(x) if str(x).isdigit() else 0, reverse=True)[:MAX_SEEN_IDS_PER_CATEGORY]
+
 def append_log(entry: dict, path: str = LOG_FILE):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
@@ -279,8 +285,8 @@ def run_once(
         curr_ids = {p["post_id"] for p in posts}
         if is_first:
             ex_ids.update(curr_ids)
-            seen[menu_key] = list(ex_ids)
-            # При первой инициализации загружаем последние 4 поста из главного раздела, чтобы журнал и контекст сразу работали
+            seen[menu_key] = _trim_ids(ex_ids)
+            # При первой инициализации загружаем до 6 последних постов (по 3 из раздела), чтобы журнал и контекст сразу работали
             if need_initial_seed and len(seeded_posts) < 6:
                 for p in posts[:3]:
                     if len(seeded_posts) >= 6:
@@ -329,9 +335,8 @@ def run_once(
             try:
                 detail = fetch_detail(session, menu_key, board_id, pid)
             except SessionExpiredError as e:
-                seen[menu_key] = list(ex_ids)
-                if uid: save_dgist_seen_ids(uid, seen)
-                save_seen(seen, state_file)
+                # Не сохраняем seen: вызывающий код перелогинится и перезапустит проверку,
+                # иначе уже обработанные посты пометились бы просмотренными и уведомления о них потерялись бы.
                 return {"new_important": new_imp, "new_minor": new_min, "digest_top10": [], "recent_posts": recent_stored, "error": str(e)}
             except Exception as e:
                 print(f"[DETAIL ERROR] post={pid}: {e}")
@@ -366,7 +371,7 @@ def run_once(
             else:
                 seeded_posts.append(entry)
             ex_ids.add(pid)
-        seen[menu_key] = list(ex_ids)
+        seen[menu_key] = _trim_ids(ex_ids)
 
     newly_found = new_imp + new_min + seeded_posts
     if newly_found:

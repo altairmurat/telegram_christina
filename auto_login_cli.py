@@ -57,7 +57,7 @@ def main():
         email_app_password=email_app_password,
         imap_host=imap_host,
     )
-    # cookie уже сохранена внутри login_for_telegram_user в файл —
+    # cookie и storage_state уже сохранены внутри login_for_telegram_user в БД —
     # родительскому процессу (боту) достаточно знать, что мы вышли с кодом 0
     print("OK")
 

@@ -18,7 +18,9 @@ import json
 import os
 import random
 import re
+import threading
 import time
+import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, File, Header, Request, UploadFile
@@ -47,6 +49,37 @@ ACTION_RU_LABELS = {
     "remove_follower": "Удалить из подписчиков",
     "mutual_break": "Взаимный разрыв (отписаться + удалить)",
 }
+ALLOWED_IG_ACTIONS = ("", "keep") + EXECUTABLE_IG_ACTIONS
+MAX_USERNAME_LEN = 64
+
+# Пер-пользовательские блокировки read-modify-write сейфа: фоновый воркер и запросы Mini App
+# работают в разных потоках (asyncio.to_thread) и без блокировки затирали бы изменения друг друга.
+_vault_locks: Dict[str, threading.Lock] = {}
+_vault_locks_guard = threading.Lock()
+
+
+def _vault_lock(tg_user_id: int | str) -> threading.Lock:
+    key = str(tg_user_id)
+    with _vault_locks_guard:
+        lk = _vault_locks.get(key)
+        if lk is None:
+            lk = _vault_locks[key] = threading.Lock()
+        return lk
+
+
+def _locked_response() -> JSONResponse:
+    return JSONResponse(
+        {"ok": False, "locked": True, "error": "Сейф защищён PIN-кодом — введи его в окне «🔐 AES-256»"},
+        status_code=403,
+    )
+
+
+async def _read_json_body(request: Request) -> Dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 def _clean_url_str(val: Optional[str]) -> str:
@@ -164,6 +197,7 @@ def resolve_tg_user_id(
     x_telegram_init_data: Optional[str] = None,
     x_session_token: Optional[str] = None,
     query_token: Optional[str] = None,
+    request: Optional[Request] = None,
 ) -> Optional[str]:
     if x_telegram_init_data:
         uid = ig_crypto_db.verify_telegram_webapp_init_data(x_telegram_init_data)
@@ -174,10 +208,17 @@ def resolve_tg_user_id(
         uid = ig_crypto_db.verify_signed_session_token(tok)
         if uid:
             return uid
-    # В локальной разработке разрешаем OWNER_ID, а на публичном HTTPS требуем подписанный токен или Telegram initData
+    # В локальной разработке (без публичного HTTPS) пускаем как OWNER_ID — но только запросы с самой машины,
+    # иначе сервер, развёрнутый по голому http://, отдавал бы сейф владельца любому в сети.
     if not get_public_base_url().startswith("https://"):
-        return str(OWNER_ID)
+        host = (request.client.host if request is not None and request.client else "") or ""
+        if host in ("127.0.0.1", "::1", "localhost"):
+            return str(OWNER_ID)
     return None
+
+
+def _auth(request: Request, init_data: Optional[str], session_token: Optional[str]) -> Optional[str]:
+    return resolve_tg_user_id(init_data, session_token, request.query_params.get("token"), request)
 
 
 def ensure_user_vault_loaded(
@@ -186,11 +227,15 @@ def ensure_user_vault_loaded(
     raw_state, actions, pinfo = ig_crypto_db.vault_storage.load_vault(tg_user_id, user_pin=user_pin)
     if pinfo.get("locked"):
         return ig_parser.empty_raw_state(), {}, pinfo
-    if raw_state is None:
-        raw_state = ig_parser.empty_raw_state()
-        actions = {}
     if isinstance(raw_state, dict) and "raw_state" in raw_state and "following" not in raw_state:
         raw_state = raw_state["raw_state"]
+    if not isinstance(raw_state, dict):
+        raw_state = {}
+    # Сейф, созданный через save_meta (только кука), хранит пустой `{}` — дополняем до полной структуры
+    for k, v in ig_parser.empty_raw_state().items():
+        raw_state.setdefault(k, v)
+    if not isinstance(actions, dict):
+        actions = {}
     return raw_state, actions, pinfo
 
 
@@ -253,6 +298,7 @@ async def _run_ig_auto_worker(uid_str: str):
     - При серии решений подряд выдерживает безопасную анти-спам паузу 22–36 сек между запросами к Instagram.
     - Перед самым запросом перепроверяет БД: если пользователь нажал «Шаг назад» (Отмена), пропускает!
     """
+    global _last_ig_error
     executed_batch: List[str] = []
     try:
         while True:
@@ -315,7 +361,13 @@ async def _run_ig_auto_worker(uid_str: str):
             _ig_last_exec_ts[uid_str] = time.time()
 
             def _commit_result():
-                raw_state, actions_cur, _ = ensure_user_vault_loaded(uid_str)
+                with _vault_lock(uid_str):
+                    _commit_result_locked()
+
+            def _commit_result_locked():
+                raw_state, actions_cur, pinfo_cur = ensure_user_vault_loaded(uid_str)
+                if pinfo_cur.get("locked"):
+                    return
                 cur_entry = actions_cur.get(uname)
                 if not isinstance(cur_entry, dict):
                     return
@@ -367,6 +419,11 @@ async def _run_ig_auto_worker(uid_str: str):
                     f"Обнови куку через /connectig или нажми «Продолжить» в окне <b>🤖 IG Авто</b> внутри Mini App.",
                 )
                 break
+    except asyncio.CancelledError:
+        raise
+    except Exception as ex:
+        _last_ig_error = f"IG auto worker: {ex}"
+        traceback.print_exc()
     finally:
         if executed_batch:
             batch_txt = "\n".join(executed_batch)
@@ -420,7 +477,8 @@ def build_export_files(raw_state: Dict[str, Any], actions: Dict[str, Any]) -> Tu
 
 def format_radar_message_html(tg_user_id: int | str) -> str:
     raw_state, actions, pinfo = ensure_user_vault_loaded(tg_user_id)
-    if not pinfo.get("exists"):
+    has_lists = any(raw_state.get(k) for k in ("following", "followers", "pending_requests"))
+    if not pinfo.get("exists") or (not pinfo.get("locked") and not has_lists):
         blind = html.escape(pinfo.get("blind_uid", "")[:22])
         return (
             "🔥 <b>InstaSwipe Vault — Проверка подписок Instagram</b>\n\n"
@@ -490,10 +548,10 @@ HOWTO_EXPORT_HTML = (
 )
 
 
-async def send_exports_via_telethon(chat_id: int, tg_user_id: int | str) -> bool:
+async def send_exports_via_telethon(chat_id: int, tg_user_id: int | str, user_pin: str = "") -> bool:
     if not _client_ref:
         return False
-    raw_state, actions, pinfo = await asyncio.to_thread(ensure_user_vault_loaded, tg_user_id)
+    raw_state, actions, pinfo = await asyncio.to_thread(ensure_user_vault_loaded, tg_user_id, user_pin)
     if pinfo.get("locked") or not actions:
         return False
     json_bytes, csv_bytes = await asyncio.to_thread(build_export_files, raw_state, actions)
@@ -533,7 +591,7 @@ def get_instagram_ai_context_for_user(uid: int, user_query: str = "") -> str:
     pending = [p for p in profiles if p["tab"] == "pending"]
 
     lines = [
-        f"Сводка Instagram пользователя (InstaSwipe Vault):",
+        "Сводка Instagram пользователя (InstaSwipe Vault):",
         f"- Всего подписок: {s['total_following']}, подписчиков: {s['total_followers']}, взаимность: {s['reciprocity_rate']}%, карма: {s['follower_ratio']}x",
         f"- Не подписаны в ответ (not_back): {s['not_back_count']} (из них призраков 0% контакта: {s['ghosts_count']})",
         f"- Взаимные: {s['mutual_count']}, подписаны только на пользователя (fans): {s['fans_count']}, висящие заявки: {s['pending_count']}",
@@ -544,6 +602,9 @@ def get_instagram_ai_context_for_user(uid: int, user_query: str = "") -> str:
             for p in not_back[:35]
         )
         lines.append(f"Примеры невзаимных подписок (первые 35): {sample_nb}")
+    if ghosts:
+        sample_g = ", ".join(f"@{p['username']}" for p in ghosts[:25])
+        lines.append(f"Призраки (невзаимные без контакта, первые 25): {sample_g}")
     if pending:
         sample_p = ", ".join(f"@{p['username']} ({p['followed_date']})" for p in pending[:20])
         lines.append(f"Висящие непринятые заявки: {sample_p}")
@@ -621,6 +682,13 @@ async def try_handle_instagram_file_upload(client, event, uid: int, user_states:
         return False
 
     def _ingest_sync():
+        try:
+            with _vault_lock(uid):
+                return _ingest_sync_locked()
+        except ig_crypto_db.VaultLockedError:
+            return None, None, None, ["LOCKED"]
+
+    def _ingest_sync_locked():
         raw_state, actions, pinfo = ensure_user_vault_loaded(uid)
         if pinfo.get("locked"):
             return None, None, None, ["LOCKED"]
@@ -711,6 +779,10 @@ async def _connect_and_activate_cookie(uid: int | str, raw_cookie_text: str, use
         return ver
 
     def _save_and_queue():
+        with _vault_lock(uid):
+            return _save_and_queue_locked()
+
+    def _save_and_queue_locked():
         ig_crypto_db.vault_storage.save_meta(
             uid,
             {
@@ -737,7 +809,10 @@ async def _connect_and_activate_cookie(uid: int | str, raw_cookie_text: str, use
                     ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=user_pin)
         return queued_now
 
-    queued_cnt = await asyncio.to_thread(_save_and_queue)
+    try:
+        queued_cnt = await asyncio.to_thread(_save_and_queue)
+    except ig_crypto_db.VaultLockedError:
+        return {"ok": False, "message": "Сейф защищён PIN-кодом — подключи куку внутри Mini App после ввода PIN."}
     trigger_ig_auto_worker(uid)
     ver["queued_count"] = queued_cnt
     return ver
@@ -832,7 +907,7 @@ def register_instaswipe_handlers(client, user_states: dict):
     async def igstats_cmd(e):
         await send_instaswipe_hub(client, e, e.sender_id, user_states)
 
-    @client.on(events.NewMessage(pattern=r'(?i)^/(connectig|igcookie|iglogin)(@\w+)?(?:\s+(.*))?$'))
+    @client.on(events.NewMessage(pattern=r'(?is)^/(connectig|igcookie|iglogin)(@\w+)?(?:\s+(.*))?$'))
     async def connectig_cmd(e):
         arg = (e.pattern_match.group(3) or "").strip()
         if arg:
@@ -864,6 +939,8 @@ def register_instaswipe_handlers(client, user_states: dict):
             ig_crypto_db.vault_storage.save_meta,
             e.sender_id,
             {"ig_cookies": {}, "ig_username": "", "ig_ds_user_id": "", "auto_execute": False, "paused_reason": ""},
+            "",
+            True,
         )
         user_states.pop(e.sender_id, None)
         await e.reply("🔌 Сессия Instagram отключена и удалена из зашифрованного сейфа.")
@@ -967,6 +1044,30 @@ async def instaswipe_health():
     }
 
 
+_EMPTY_AUTO_IG = {
+    "connected": False,
+    "ig_username": "",
+    "ig_ds_user_id": "",
+    "auto_execute": True,
+    "paused_reason": "",
+    "pending_count": 0,
+    "done_count": 0,
+    "error_count": 0,
+    "unqueued_count": 0,
+    "worker_running": False,
+}
+
+
+def _maybe_trigger_worker(uid: str, auto_ig: Dict[str, Any]):
+    if (
+        auto_ig.get("connected")
+        and auto_ig.get("auto_execute")
+        and not auto_ig.get("paused_reason")
+        and auto_ig.get("pending_count", 0) > 0
+    ):
+        trigger_ig_auto_worker(uid)
+
+
 @instaswipe_router.get("/api/instaswipe/data")
 @instaswipe_router.get("/api/data")
 async def api_ig_get_data(
@@ -975,22 +1076,13 @@ async def api_ig_get_data(
     x_session_token: Optional[str] = Header(default=None),
     x_vault_pin: Optional[str] = Header(default=""),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid:
         return JSONResponse({
             "profiles": [],
             "summary": {},
-            "auto_ig": {
-                "connected": False,
-                "ig_username": "",
-                "auto_execute": True,
-                "paused_reason": "",
-                "pending_count": 0,
-                "done_count": 0,
-                "error_count": 0,
-                "unqueued_count": 0,
-                "worker_running": False,
-            },
+            "auth_error": True,
+            "auto_ig": dict(_EMPTY_AUTO_IG),
             "privacy": {
                 "blind_uid": "Открой через кнопку в Telegram-боте (/insta)",
                 "exists": False,
@@ -1001,19 +1093,57 @@ async def api_ig_get_data(
                 "ciphertext_bytes": 0,
             },
         })
-    raw_state, actions, pinfo = await asyncio.to_thread(ensure_user_vault_loaded, uid, x_vault_pin or "")
+    pin = x_vault_pin or ""
+    raw_state, actions, pinfo = await asyncio.to_thread(ensure_user_vault_loaded, uid, pin)
     if pinfo.get("locked"):
-        return JSONResponse({"profiles": [], "summary": {}, "privacy": pinfo, "auto_ig": {"connected": False}})
+        return JSONResponse({"profiles": [], "summary": {}, "privacy": pinfo, "auto_ig": dict(_EMPTY_AUTO_IG)})
     compiled = await asyncio.to_thread(ig_parser.compile_dataset_from_raw, raw_state, actions)
-    auto_ig = await asyncio.to_thread(get_auto_ig_summary, uid, actions, x_vault_pin or "")
-    if auto_ig["connected"] and auto_ig["auto_execute"] and not auto_ig["paused_reason"] and auto_ig["pending_count"] > 0:
-        trigger_ig_auto_worker(uid)
+    auto_ig = await asyncio.to_thread(get_auto_ig_summary, uid, actions, pin)
+    _maybe_trigger_worker(uid, auto_ig)
     return JSONResponse({
         "profiles": compiled["profiles"],
         "summary": compiled["summary"],
         "privacy": pinfo,
         "auto_ig": auto_ig,
     })
+
+
+def _apply_action_entry(
+    actions: Dict[str, Any], username: str, action: str, tag: str, now: str, keep_tag: bool = False
+):
+    """Записывает решение по одному профилю в карту `actions` (общая логика одиночного и пакетного API)."""
+    prev = actions.get(username) if isinstance(actions.get(username), dict) else {}
+    if keep_tag:
+        tag = prev.get("tag", "")
+    if not action and not tag:
+        actions.pop(username, None)
+        return
+    # Если действие уже выполнено в IG и само действие не поменялось (например, добавили тег) — сохраняем done
+    if action and prev.get("action") == action and prev.get("exec_status") == "done":
+        exec_status, exec_msg = "done", prev.get("exec_msg", "")
+    elif action in EXECUTABLE_IG_ACTIONS:
+        exec_status, exec_msg = "pending", ""
+    else:
+        exec_status, exec_msg = "", ""
+    actions[username] = {
+        "action": action,
+        "tag": tag,
+        "updated_at": now,
+        "exec_status": exec_status,
+        "exec_msg": exec_msg,
+    }
+
+
+def _normalize_action(raw: Any) -> Optional[str]:
+    act = str(raw or "").strip()
+    if act == "reset":
+        act = ""
+    return act if act in ALLOWED_IG_ACTIONS else None
+
+
+def _normalize_username(raw: Any) -> str:
+    u = str(raw or "").strip().lstrip("@")
+    return u if 0 < len(u) <= MAX_USERNAME_LEN else ""
 
 
 @instaswipe_router.post("/api/instaswipe/action")
@@ -1024,45 +1154,36 @@ async def api_ig_save_action(
     x_session_token: Optional[str] = Header(default=None),
     x_vault_pin: Optional[str] = Header(default=""),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid:
         return JSONResponse({"ok": False, "error": "Unauthorized: open from Telegram bot (/insta)"}, status_code=401)
-    body = await request.json()
-    username = str(body.get("username", "")).strip()
-    action = str(body.get("action", "")).strip()
-    tag = str(body.get("tag", "")).strip()
+    body = await _read_json_body(request)
+    username = _normalize_username(body.get("username"))
+    action = _normalize_action(body.get("action"))
+    tag = str(body.get("tag", "") or "").strip()[:64]
+    if not username or action is None:
+        return JSONResponse({"ok": False, "error": "Некорректный username или action"}, status_code=400)
+    pin = x_vault_pin or ""
 
     def _save():
-        raw_state, actions, _ = ensure_user_vault_loaded(uid, user_pin=x_vault_pin or "")
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-        prev = actions.get(username) if isinstance(actions.get(username), dict) else {}
-        if action == "reset" and not tag:
-            actions.pop(username, None)
-        else:
-            # Если действие уже было выполнено в IG и само действие не поменялось (например, добавили тег), сохраняем done
-            if prev.get("action") == action and prev.get("exec_status") == "done":
-                exec_status = "done"
-                exec_msg = prev.get("exec_msg", "")
-            elif action in EXECUTABLE_IG_ACTIONS:
-                exec_status = "pending"
-                exec_msg = ""
-            else:
-                exec_status = ""
-                exec_msg = ""
-            actions[username] = {
-                "action": action,
-                "tag": tag,
-                "updated_at": now,
-                "exec_status": exec_status,
-                "exec_msg": exec_msg,
-            }
-        if not ig_crypto_db.vault_storage.update_actions_only(uid, actions, user_pin=x_vault_pin or ""):
-            ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=x_vault_pin or "")
-        return get_auto_ig_summary(uid, actions, x_vault_pin or "")
+        with _vault_lock(uid):
+            raw_state, actions, pinfo = ensure_user_vault_loaded(uid, user_pin=pin)
+            if pinfo.get("locked"):
+                return None
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+            _apply_action_entry(actions, username, action, tag, now)
+            if not ig_crypto_db.vault_storage.update_actions_only(uid, actions, user_pin=pin):
+                ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=pin)
+            return get_auto_ig_summary(uid, actions, pin)
 
-    auto_ig = await asyncio.to_thread(_save)
-    if action in EXECUTABLE_IG_ACTIONS and auto_ig["connected"] and auto_ig["auto_execute"] and not auto_ig["paused_reason"]:
-        trigger_ig_auto_worker(uid)
+    try:
+        auto_ig = await asyncio.to_thread(_save)
+    except ig_crypto_db.VaultLockedError:
+        auto_ig = None
+    if auto_ig is None:
+        return _locked_response()
+    if action in EXECUTABLE_IG_ACTIONS:
+        _maybe_trigger_worker(uid, auto_ig)
     return {"ok": True, "auto_ig": auto_ig}
 
 
@@ -1074,37 +1195,37 @@ async def api_ig_batch_action(
     x_session_token: Optional[str] = Header(default=None),
     x_vault_pin: Optional[str] = Header(default=""),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid:
         return JSONResponse({"ok": False, "error": "Unauthorized: open from Telegram bot (/insta)"}, status_code=401)
-    body = await request.json()
-    usernames = body.get("usernames", [])
-    action = str(body.get("action", "unfollow_me")).strip()
+    body = await _read_json_body(request)
+    raw_list = body.get("usernames") if isinstance(body.get("usernames"), list) else []
+    usernames = [u for u in (_normalize_username(x) for x in raw_list) if u]
+    action = _normalize_action(body.get("action", "unfollow_me"))
+    if action is None:
+        return JSONResponse({"ok": False, "error": "Некорректный action"}, status_code=400)
+    pin = x_vault_pin or ""
 
     def _batch():
-        raw_state, actions, _ = ensure_user_vault_loaded(uid, user_pin=x_vault_pin or "")
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-        exec_st = "pending" if action in EXECUTABLE_IG_ACTIONS else ""
-        for u in usernames:
-            if u:
-                u_str = str(u)
-                prev = actions.get(u_str) if isinstance(actions.get(u_str), dict) else {}
-                if prev.get("action") == action and prev.get("exec_status") == "done":
-                    continue
-                actions[u_str] = {
-                    "action": action,
-                    "tag": prev.get("tag", ""),
-                    "updated_at": now,
-                    "exec_status": exec_st,
-                    "exec_msg": "",
-                }
-        if not ig_crypto_db.vault_storage.update_actions_only(uid, actions, user_pin=x_vault_pin or ""):
-            ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=x_vault_pin or "")
-        return get_auto_ig_summary(uid, actions, x_vault_pin or "")
+        with _vault_lock(uid):
+            raw_state, actions, pinfo = ensure_user_vault_loaded(uid, user_pin=pin)
+            if pinfo.get("locked"):
+                return None
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+            for u in usernames:
+                _apply_action_entry(actions, u, action, "", now, keep_tag=True)
+            if not ig_crypto_db.vault_storage.update_actions_only(uid, actions, user_pin=pin):
+                ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=pin)
+            return get_auto_ig_summary(uid, actions, pin)
 
-    auto_ig = await asyncio.to_thread(_batch)
-    if action in EXECUTABLE_IG_ACTIONS and auto_ig["connected"] and auto_ig["auto_execute"] and not auto_ig["paused_reason"]:
-        trigger_ig_auto_worker(uid)
+    try:
+        auto_ig = await asyncio.to_thread(_batch)
+    except ig_crypto_db.VaultLockedError:
+        auto_ig = None
+    if auto_ig is None:
+        return _locked_response()
+    if action in EXECUTABLE_IG_ACTIONS:
+        _maybe_trigger_worker(uid, auto_ig)
     return {"ok": True, "count": len(usernames), "auto_ig": auto_ig}
 
 
@@ -1115,14 +1236,17 @@ async def api_ig_connect_cookie(
     x_session_token: Optional[str] = Header(default=None),
     x_vault_pin: Optional[str] = Header(default=""),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid:
         return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
-    body = await request.json()
-    raw_cookie = str(body.get("cookie", "")).strip()
-    res = await _connect_and_activate_cookie(uid, raw_cookie, user_pin=x_vault_pin or "")
-    auto_ig = await asyncio.to_thread(get_auto_ig_summary, uid, None, x_vault_pin or "")
-    return {"ok": bool(res.get("ok")), "result": res, "auto_ig": auto_ig}
+    body = await _read_json_body(request)
+    raw_cookie = str(body.get("cookie", "") or "").strip()
+    pin = x_vault_pin or ""
+    res = await _connect_and_activate_cookie(uid, raw_cookie, user_pin=pin)
+    # Сами куки не отдаём обратно в браузер
+    res_public = {k: v for k, v in res.items() if k != "cookies"}
+    auto_ig = await asyncio.to_thread(get_auto_ig_summary, uid, None, pin)
+    return {"ok": bool(res.get("ok")), "result": res_public, "auto_ig": auto_ig}
 
 
 @instaswipe_router.post("/api/instaswipe/toggle_auto")
@@ -1132,37 +1256,45 @@ async def api_ig_toggle_auto(
     x_session_token: Optional[str] = Header(default=None),
     x_vault_pin: Optional[str] = Header(default=""),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid:
         return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
-    body = await request.json()
+    body = await _read_json_body(request)
     auto_execute = body.get("auto_execute")
     run_cart_now = bool(body.get("run_cart_now", False))
+    pin = x_vault_pin or ""
 
     def _update():
-        updates: Dict[str, Any] = {"paused_reason": ""}
-        if auto_execute is not None:
-            updates["auto_execute"] = bool(auto_execute)
-        if run_cart_now:
-            updates["auto_execute"] = True
-        ig_crypto_db.vault_storage.save_meta(uid, updates, user_pin=x_vault_pin or "")
-        raw_state, actions, pinfo = ensure_user_vault_loaded(uid, user_pin=x_vault_pin or "")
-        if run_cart_now and not pinfo.get("locked"):
-            changed = 0
-            for uname, entry in actions.items():
-                if isinstance(entry, dict) and entry.get("action") in EXECUTABLE_IG_ACTIONS:
-                    if entry.get("exec_status") != "done":
-                        entry["exec_status"] = "pending"
-                        entry["exec_msg"] = ""
-                        changed += 1
-            if changed > 0:
-                if not ig_crypto_db.vault_storage.update_actions_only(uid, actions, user_pin=x_vault_pin or ""):
-                    ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=x_vault_pin or "")
-        return get_auto_ig_summary(uid, actions, x_vault_pin or "")
+        with _vault_lock(uid):
+            raw_state, actions, pinfo = ensure_user_vault_loaded(uid, user_pin=pin)
+            if pinfo.get("locked"):
+                return None
+            updates: Dict[str, Any] = {"paused_reason": ""}
+            if auto_execute is not None:
+                updates["auto_execute"] = bool(auto_execute)
+            if run_cart_now:
+                updates["auto_execute"] = True
+            ig_crypto_db.vault_storage.save_meta(uid, updates, user_pin=pin)
+            if run_cart_now:
+                changed = 0
+                for entry in actions.values():
+                    if isinstance(entry, dict) and entry.get("action") in EXECUTABLE_IG_ACTIONS:
+                        if entry.get("exec_status") != "done":
+                            entry["exec_status"] = "pending"
+                            entry["exec_msg"] = ""
+                            changed += 1
+                if changed > 0:
+                    if not ig_crypto_db.vault_storage.update_actions_only(uid, actions, user_pin=pin):
+                        ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=pin)
+            return get_auto_ig_summary(uid, actions, pin)
 
-    auto_ig = await asyncio.to_thread(_update)
-    if auto_ig["connected"] and auto_ig["auto_execute"] and auto_ig["pending_count"] > 0:
-        trigger_ig_auto_worker(uid)
+    try:
+        auto_ig = await asyncio.to_thread(_update)
+    except ig_crypto_db.VaultLockedError:
+        auto_ig = None
+    if auto_ig is None:
+        return _locked_response()
+    _maybe_trigger_worker(uid, auto_ig)
     return {"ok": True, "auto_ig": auto_ig}
 
 
@@ -1173,16 +1305,18 @@ async def api_ig_disconnect_cookie(
     x_session_token: Optional[str] = Header(default=None),
     x_vault_pin: Optional[str] = Header(default=""),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid:
         return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+    pin = x_vault_pin or ""
     await asyncio.to_thread(
         ig_crypto_db.vault_storage.save_meta,
         uid,
         {"ig_cookies": {}, "ig_username": "", "ig_ds_user_id": "", "auto_execute": False, "paused_reason": ""},
-        x_vault_pin or "",
+        pin,
+        True,
     )
-    auto_ig = await asyncio.to_thread(get_auto_ig_summary, uid, None, x_vault_pin or "")
+    auto_ig = await asyncio.to_thread(get_auto_ig_summary, uid, None, pin)
     return {"ok": True, "auto_ig": auto_ig}
 
 
@@ -1195,22 +1329,46 @@ async def api_ig_upload_files(
     x_session_token: Optional[str] = Header(default=None),
     x_vault_pin: Optional[str] = Header(default=""),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid:
         return JSONResponse({"ok": False, "error": "Unauthorized: open from Telegram bot (/insta)"}, status_code=401)
     bundle: List[Tuple[str, bytes]] = []
+    total_bytes = 0
     for f in files:
         content = await f.read()
+        total_bytes += len(content)
+        if total_bytes > MAX_IG_FILE_BYTES:
+            return JSONResponse(
+                {"ok": False, "error": "Слишком много данных (> 150 МБ). Выбери только JSON-файлы выгрузки."},
+                status_code=413,
+            )
         bundle.append((f.filename or "file.json", content))
+    pin = x_vault_pin or ""
 
     def _process():
-        raw_state, actions, _ = ensure_user_vault_loaded(uid, user_pin=x_vault_pin or "")
-        raw_state, recognized = ig_parser.ingest_files_bundle(bundle, raw_state)
-        compiled = ig_parser.compile_dataset_from_raw(raw_state, actions)
-        save_info = ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=x_vault_pin or "")
-        return recognized, len(compiled["profiles"]), save_info
+        with _vault_lock(uid):
+            raw_state, actions, pinfo = ensure_user_vault_loaded(uid, user_pin=pin)
+            if pinfo.get("locked"):
+                return None
+            raw_state, recognized = ig_parser.ingest_files_bundle(bundle, raw_state)
+            if not recognized:
+                return recognized, 0, None
+            compiled = ig_parser.compile_dataset_from_raw(raw_state, actions)
+            save_info = ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=pin)
+            return recognized, len(compiled["profiles"]), save_info
 
-    recognized, total_profiles, save_info = await asyncio.to_thread(_process)
+    try:
+        out = await asyncio.to_thread(_process)
+    except ig_crypto_db.VaultLockedError:
+        out = None
+    if out is None:
+        return _locked_response()
+    recognized, total_profiles, save_info = out
+    if not recognized:
+        return JSONResponse(
+            {"ok": False, "error": "Не найдено файлов подписок Instagram. Нужна выгрузка в формате JSON (не HTML)."},
+            status_code=422,
+        )
     return {
         "ok": True,
         "recognized_files": recognized,
@@ -1227,18 +1385,27 @@ async def api_ig_set_pin(
     x_telegram_init_data: Optional[str] = Header(default=None),
     x_session_token: Optional[str] = Header(default=None),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid:
         return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
-    body = await request.json()
-    new_pin = str(body.get("pin", "")).strip()
-    old_pin = str(body.get("old_pin", "")).strip()
+    body = await _read_json_body(request)
+    new_pin = str(body.get("pin", "") or "").strip()
+    old_pin = str(body.get("old_pin", "") or "").strip()
 
     def _rekey():
-        raw_state, actions, _ = ensure_user_vault_loaded(uid, user_pin=old_pin)
-        return ig_crypto_db.vault_storage.save_vault(uid, raw_state, actions, user_pin=new_pin)
+        with _vault_lock(uid):
+            raw_state, actions, pinfo = ensure_user_vault_loaded(uid, user_pin=old_pin)
+            # Неверный текущий PIN: НЕ перешифровываем, иначе пустое состояние затёрло бы настоящий сейф
+            if pinfo.get("locked"):
+                return None
+            meta = ig_crypto_db.vault_storage.load_meta(uid, user_pin=old_pin)
+            return ig_crypto_db.vault_storage.save_vault(
+                uid, raw_state, actions, meta=meta, user_pin=new_pin, rekey=True,
+            )
 
     info = await asyncio.to_thread(_rekey)
+    if info is None:
+        return JSONResponse({"ok": False, "locked": True, "error": "Неверный текущий PIN-код"}, status_code=403)
     return {"ok": True, "privacy": info}
 
 
@@ -1249,7 +1416,7 @@ async def api_ig_wipe(
     x_telegram_init_data: Optional[str] = Header(default=None),
     x_session_token: Optional[str] = Header(default=None),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid:
         return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
     deleted = await asyncio.to_thread(ig_crypto_db.vault_storage.wipe_vault, uid)
@@ -1262,11 +1429,12 @@ async def api_ig_send_export_to_bot(
     request: Request,
     x_telegram_init_data: Optional[str] = Header(default=None),
     x_session_token: Optional[str] = Header(default=None),
+    x_vault_pin: Optional[str] = Header(default=""),
 ):
-    uid = resolve_tg_user_id(x_telegram_init_data, x_session_token, request.query_params.get("token"))
+    uid = _auth(request, x_telegram_init_data, x_session_token)
     if not uid or not str(uid).lstrip("-").isdigit():
-        return {"ok": False, "error": "Открой Mini App через кнопку в Telegram-боте"}
-    ok = await send_exports_via_telethon(int(uid), uid)
+        return JSONResponse({"ok": False, "error": "Открой Mini App через кнопку в Telegram-боте"}, status_code=401)
+    ok = await send_exports_via_telethon(int(uid), uid, user_pin=x_vault_pin or "")
     if not ok:
         return {"ok": False, "error": "Корзина пуста или клиент Telegram не готов"}
     return {"ok": True}

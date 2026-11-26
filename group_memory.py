@@ -14,6 +14,9 @@ _topic_title_cache: dict[tuple[int, int], str] = {}
 # Кэш проверки членства пользователя в группе: {(chat_id, user_id): (is_member: bool, ts: float)}
 _membership_cache: dict[tuple[int, int], tuple[bool, float]] = {}
 MEMBERSHIP_CACHE_TTL_SEC = 180
+# Служебные действия, несущие название топика форума (у MessageActionChatEditTitle тоже есть .title,
+# но это переименование самой группы — его нельзя сохранять как топик)
+_TOPIC_ACTIONS = (types.MessageActionTopicCreate, types.MessageActionTopicEdit)
 
 
 def get_topic_id(event) -> int | None:
@@ -59,8 +62,8 @@ async def resolve_topic_title(client, chat_id: int, topic_id: int | None) -> str
     # Пытаемся получить service message о создании топика
     try:
         top_msg = await client.get_messages(chat_id, ids=topic_id)
-        action = getattr(top_msg, "action", None)
-        if action and hasattr(action, "title") and action.title:
+        action = getattr(top_msg, "action", None) if top_msg else None
+        if isinstance(action, _TOPIC_ACTIONS) and action.title:
             t = action.title.strip()
             save_or_update_topic(chat_id, topic_id, t)
             return t
@@ -88,9 +91,10 @@ async def record_group_message(client, event):
 
     # Проверяем служебные действия создания/переименования топиков
     action = getattr(event.message, "action", None)
-    if action and hasattr(action, "title") and action.title:
-        tid = topic_id or event.message.id
-        save_or_update_topic(chat_id, tid, action.title)
+    if action is not None:
+        if isinstance(action, _TOPIC_ACTIONS) and action.title:
+            tid = topic_id or event.message.id
+            save_or_update_topic(chat_id, tid, action.title)
         return
 
     text = (event.raw_text or "").strip()

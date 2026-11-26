@@ -53,7 +53,8 @@ CONFIRMATION_MARKERS = (
     "다른 응답 제출",
     "отправить ещё один ответ",
     "отправить еще один ответ",
-    "formresponse",
+    # ВНИМАНИЕ: "formresponse" здесь быть не должно — эта подстрока есть в action любой
+    # страницы формы, из-за чего ошибка валидации ошибочно считалась успешной отправкой.
 )
 
 VALIDATION_ERROR_MARKERS = (
@@ -238,7 +239,13 @@ def parse_google_form(url: str) -> dict:
         }
 
     raw_json = _extract_balanced_json_array(html)
-    if not raw_json:
+    data = None
+    if raw_json:
+        try:
+            data = json.loads(raw_json)
+        except ValueError:
+            data = None
+    if not isinstance(data, list):
         return {
             "ok": False,
             "status": "parse_error",
@@ -248,8 +255,7 @@ def parse_google_form(url: str) -> dict:
             "error": "Не удалось извлечь структуру полей Google Forms.",
         }
 
-    data = json.loads(raw_json)
-    form_meta = data[1] if len(data) > 1 and isinstance(data[1], list) else []
+    form_meta =data[1] if len(data) > 1 and isinstance(data[1], list) else []
     form_desc = (form_meta[0] or "") if len(form_meta) > 0 else ""
     form_title = (form_meta[8] or "") if len(form_meta) > 8 else ""
     raw_items = form_meta[1] if (len(form_meta) > 1 and isinstance(form_meta[1], list)) else []

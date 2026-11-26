@@ -90,6 +90,9 @@ def resolve_timezone_name(raw: str | None) -> str | None:
     m = re.match(r"^(?:utc|gmt)?\s*([+-]?\d{1,2})(?::?(\d{2}))?$", s, re.IGNORECASE)
     if m:
         hrs = int(m.group(1))
+        if m.group(2) and m.group(2) != "00":
+            # Смещения с минутами (+05:30, +09:30) нельзя корректно свести к Etc/GMT±N — пусть указывают город/IANA-имя
+            return None
         offset_presets = {
             9: "Asia/Seoul",
             5: "Asia/Almaty",
@@ -125,8 +128,10 @@ def get_user_timezone(uid: int | None) -> str:
                 if valid:
                     _tz_cache[uid] = valid
                     return valid
-    except Exception:
-        pass
+    except Exception as ex:
+        # Не кэшируем дефолт при временной ошибке БД, чтобы не потерять настройку пользователя до рестарта
+        print(f"[TIMEZONE] Error loading timezone for {uid}: {ex}")
+        return DEFAULT_TIMEZONE
 
     _tz_cache[uid] = DEFAULT_TIMEZONE
     return DEFAULT_TIMEZONE

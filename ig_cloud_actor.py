@@ -155,8 +155,16 @@ def _fetch_ig_post_tokens(session: requests.Session) -> Dict[str, str]:
 def verify_ig_session_sync(cookie_dict: Dict[str, str]) -> Dict[str, Any]:
     """
     Проверяет работоспособность куки `sessionid` и возвращает информацию об аккаунте:
-    {"ok": bool, "ds_user_id": str, "username": str, "cookies": dict, "error": str}
+    {"ok": bool, "ds_user_id": str, "username": str, "cookies": dict, "message": str}
+    (`message`/`error` — текст ошибки; обработчики бота и Mini App читают `message`).
     """
+    res = _verify_ig_session_impl(cookie_dict)
+    if not res.get("ok"):
+        res.setdefault("message", res.get("error") or "Не удалось проверить сессию Instagram")
+    return res
+
+
+def _verify_ig_session_impl(cookie_dict: Dict[str, str]) -> Dict[str, Any]:
     if not cookie_dict or not cookie_dict.get("sessionid"):
         return {"ok": False, "error": "Кука sessionid не найдена."}
 
@@ -211,7 +219,7 @@ def verify_ig_session_sync(cookie_dict: Dict[str, str]) -> Dict[str, Any]:
         return {
             "ok": True,
             "ds_user_id": str(ds_uid),
-            "username": f"id:{ds_uid}",
+            "username": "",  # ник неизвестен — в интерфейсе покажется «ID <ds_user_id>»
             "cookies": updated_cookies,
         }
     except Exception as ex:
@@ -372,8 +380,10 @@ def execute_ig_action_sync(
         if err_code == "not_found":
             # Профиль удалён или переименован в IG — помечаем как выполненный/пропущенный, чтобы не застревал
             return {"ok": True, "status": "not_found", "user_id": "", "message": "Профиль не найден в IG (удалён)"}
-        if err_code in ("auth_error", "rate_limit"):
-            return {"ok": False, "status": err_code, "user_id": "", "message": err_code}
+        if err_code == "auth_error":
+            return {"ok": False, "status": err_code, "user_id": "", "message": "Сессия Instagram истекла или требует подтверждения — обнови куку через /connectig"}
+        if err_code == "rate_limit":
+            return {"ok": False, "status": err_code, "user_id": "", "message": "Instagram временно ограничил запросы (429 / Action Blocked)"}
         return {"ok": False, "status": "error", "user_id": "", "message": err_code or "ID не найден"}
 
     session.headers["Referer"] = f"https://www.instagram.com/{username.strip().lstrip('@')}/"

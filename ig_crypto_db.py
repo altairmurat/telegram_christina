@@ -11,6 +11,7 @@ Zero-Knowledge / Blind-ID криптографический слой InstaSwipe
 
 import base64
 import datetime
+import functools
 import hashlib
 import hmac
 import json
@@ -50,7 +51,14 @@ def compute_blind_uid(tg_user_id: int | str) -> str:
 
 
 def derive_user_aes_key(tg_user_id: int | str, user_pin: str = "") -> bytes:
-    secret_material = f"key:{tg_user_id}::pepper:{ENCRYPTION_PEPPER}::pin:{user_pin.strip()}".encode("utf-8")
+    # PBKDF2 на 60k итераций дорогой (~50 мс), а один запрос Mini App выводит ключ по 3–6 раз —
+    # поэтому кэшируем результат в RAM (ключ и так детерминированно вычисляется из секретов сервера).
+    return _derive_user_aes_key_cached(str(tg_user_id).strip(), (user_pin or "").strip())
+
+
+@functools.lru_cache(maxsize=512)
+def _derive_user_aes_key_cached(tg_user_id: str, user_pin: str) -> bytes:
+    secret_material = f"key:{tg_user_id}::pepper:{ENCRYPTION_PEPPER}::pin:{user_pin}".encode("utf-8")
     salt = hashlib.sha256(f"salt:{tg_user_id}:{BLIND_ID_SALT}".encode("utf-8")).digest()
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
@@ -114,22 +122,31 @@ def verify_signed_session_token(token: str) -> Optional[str]:
     return None
 
 
+INIT_DATA_MAX_AGE_SEC = 86400 * 7
+
+
 def verify_telegram_webapp_init_data(init_data: str) -> Optional[str]:
     """Проверяет криптографическую подпись `Telegram.WebApp.initData` по стандарту Telegram."""
-    if not init_data:
+    if not init_data or not BOT_TOKEN:
         return None
     parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
     received_hash = parsed.pop("hash", None)
     user_json = parsed.get("user")
-    if not user_json:
+    # Без подписи initData не принимаем вообще: иначе любой мог бы прислать `user={"id": <чужой id>}`
+    if not user_json or not received_hash:
         return None
 
-    if BOT_TOKEN and received_hash:
-        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
-        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
-        calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(calculated_hash, received_hash):
-            return None
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+    calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calculated_hash, received_hash):
+        return None
+    try:
+        auth_date = int(parsed.get("auth_date") or 0)
+    except ValueError:
+        return None
+    if auth_date and time.time() - auth_date > INIT_DATA_MAX_AGE_SEC:
+        return None
 
     try:
         user_obj = json.loads(user_json)
@@ -142,6 +159,10 @@ def verify_telegram_webapp_init_data(init_data: str) -> Optional[str]:
 # ============================================================================
 # 3. Хранилище через общий SQLAlchemy пул Кристины (Supabase PostgreSQL / SQLite)
 # ============================================================================
+
+class VaultLockedError(Exception):
+    """Сейф зашифрован другим ключом (PIN не совпадает) — запись отклонена, чтобы не потерять данные."""
+
 
 class EncryptedVaultStorage:
     def __init__(self):
@@ -167,7 +188,13 @@ class EncryptedVaultStorage:
         actions: Dict[str, Any],
         meta: Optional[Dict[str, Any]] = None,
         user_pin: str = "",
+        rekey: bool = False,
     ) -> Dict[str, Any]:
+        """
+        Шифрует и сохраняет весь сейф. Если сейф уже существует и не расшифровывается переданным
+        ключом, бросает `VaultLockedError` (защита от затирания данных при неверном PIN).
+        `rekey=True` — осознанная смена PIN (вызывающий сам передаёт расшифрованную старым ключом мету).
+        """
         self._ensure_table()
         blind_uid = compute_blind_uid(tg_user_id)
         aes_key = derive_user_aes_key(tg_user_id, user_pin=user_pin)
@@ -179,6 +206,11 @@ class EncryptedVaultStorage:
 
         with SessionLocal() as db:
             row = db.query(models.EncryptedVault).filter_by(blind_uid=blind_uid).first()
+            if row and not rekey:
+                try:
+                    decrypt_json_blob(row.encrypted_actions or "", aes_key, default={})
+                except Exception:
+                    raise VaultLockedError("Сейф защищён другим PIN-кодом")
             existing_meta = {}
             if row and row.encrypted_meta:
                 try:
@@ -273,6 +305,10 @@ class EncryptedVaultStorage:
             row = db.query(models.EncryptedVault).filter_by(blind_uid=blind_uid).first()
             if not row:
                 return False
+            try:
+                decrypt_json_blob(row.encrypted_actions or "", aes_key, default={})
+            except Exception:
+                raise VaultLockedError("Сейф защищён другим PIN-кодом")
             row.encrypted_actions = enc_actions
             row.updated_at = datetime.datetime.utcnow()
             db.commit()
@@ -294,19 +330,37 @@ class EncryptedVaultStorage:
         except Exception:
             return {}
 
-    def save_meta(self, tg_user_id: int | str, meta_updates: Dict[str, Any], user_pin: str = "") -> Dict[str, Any]:
-        """Обновляет зашифрованные метаданные сейфа (создавая пустой сейф, если его ещё не было)."""
+    def save_meta(
+        self,
+        tg_user_id: int | str,
+        meta_updates: Dict[str, Any],
+        user_pin: str = "",
+        allow_reset: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Обновляет зашифрованные метаданные сейфа (создавая пустой сейф, если его ещё не было).
+        Если сейф не расшифровывается этим ключом (неверный/отсутствующий PIN), бросает
+        `VaultLockedError`, чтобы не записать мету под чужим ключом. `allow_reset=True` разрешает
+        перезаписать метаданные без проверки (используется при отключении куки).
+        """
         self._ensure_table()
         blind_uid = compute_blind_uid(tg_user_id)
         aes_key = derive_user_aes_key(tg_user_id, user_pin=user_pin)
         now_dt = datetime.datetime.utcnow()
         with SessionLocal() as db:
             row = db.query(models.EncryptedVault).filter_by(blind_uid=blind_uid).first()
+            if row and not allow_reset:
+                # Проверяем, что ключ подходит к самому сейфу, иначе запишем мету под чужим ключом
+                try:
+                    decrypt_json_blob(row.encrypted_actions or "", aes_key, default={})
+                except Exception:
+                    raise VaultLockedError("Сейф защищён другим PIN-кодом")
             cur_meta: Dict[str, Any] = {}
             if row and row.encrypted_meta:
                 try:
                     cur_meta = decrypt_json_blob(row.encrypted_meta, aes_key, default={}) or {}
                 except Exception:
+                    # Ключ к сейфу верный (проверено выше), а мета записана под другим ключом — она уже нечитаема
                     cur_meta = {}
             cur_meta.update(meta_updates or {})
             enc_m = encrypt_json_blob(cur_meta, aes_key)

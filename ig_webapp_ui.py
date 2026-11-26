@@ -34,8 +34,16 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     --blue: #3b82f6;
     --green: #10b981;
     --cyan: #06b6d4;
+    /* Безопасные отступы: сначала значения от Telegram (Bot API 8.0+), затем от браузера */
+    --safe-top: var(--tg-safe-area-inset-top, env(safe-area-inset-top, 0px));
+    --safe-bottom: var(--tg-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+    --safe-left: var(--tg-safe-area-inset-left, env(safe-area-inset-left, 0px));
+    --safe-right: var(--tg-safe-area-inset-right, env(safe-area-inset-right, 0px));
+    /* Интерфейс намеренно тёмный — подсказываем браузеру рисовать нативные контролы тоже в тёмной теме */
+    color-scheme: dark;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html { background: var(--bg); }
   body {
     margin: 0;
     background: var(--bg-grad);
@@ -54,7 +62,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     min-height: 100dvh;
     display: flex;
     flex-direction: column;
-    padding: 10px 12px 16px;
+    padding: calc(10px + var(--safe-top)) calc(12px + var(--safe-right)) calc(16px + var(--safe-bottom)) calc(12px + var(--safe-left));
     gap: 9px;
   }
 
@@ -63,7 +71,12 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 6px;
+  }
+  .topbar-tools { display: flex; gap: 5px; }
+  @media (max-width: 400px) {
+    .brand-name { display: none; }
   }
   .brand {
     display: flex;
@@ -89,6 +102,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     border: 1px solid rgba(16, 185, 129, 0.4);
     color: #6ee7b7;
     font-weight: 700;
+    font-family: inherit;
     cursor: pointer;
   }
   .toolbar {
@@ -104,12 +118,14 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     color: var(--text);
     border: 1px solid var(--border);
     padding: 6px 10px;
+    min-height: 32px;
     border-radius: 11px;
     font-size: 12px;
     font-weight: 700;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 5px;
     white-space: nowrap;
     transition: transform 0.1s, border-color 0.15s, background 0.15s;
@@ -180,7 +196,8 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     background: #131824;
     color: var(--muted);
     border: 1px solid var(--border);
-    padding: 5px 10px;
+    padding: 5px 11px;
+    min-height: 30px;
     border-radius: 999px;
     font-size: 11.5px;
     font-weight: 600;
@@ -200,14 +217,17 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   }
   .search-input {
     flex: 1;
+    min-width: 0;
     background: #111520;
     border: 1px solid var(--border);
     color: var(--text);
-    padding: 7px 11px;
+    padding: 8px 11px;
+    min-height: 36px;
     border-radius: 11px;
-    font-size: 12.5px;
+    font-size: 13px;
     outline: none;
   }
+  .search-input::placeholder { color: #6b7591; }
   .search-input:focus { border-color: #5b6b94; }
 
   /* Progress & Undo Row */
@@ -215,15 +235,27 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
     font-size: 11.5px;
     color: var(--muted);
     padding: 0 2px;
+  }
+  .progress-row .swipe-hint {
+    font-size: 11px;
+    flex: 1;
+    min-width: 0;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .undo-btn {
     background: rgba(245, 158, 11, 0.14);
     border: 1px solid rgba(245, 158, 11, 0.4);
     color: #fcd34d;
-    padding: 3px 9px;
+    padding: 5px 11px;
+    min-height: 28px;
+    flex-shrink: 0;
     border-radius: 99px;
     font-size: 11px;
     font-weight: 700;
@@ -422,9 +454,10 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     background: rgba(255,255,255,0.04);
     border: 1px solid var(--border);
     color: var(--muted);
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 600;
-    padding: 3px 8px;
+    padding: 5px 10px;
+    min-height: 30px;
     border-radius: 99px;
     cursor: pointer;
     transition: 0.12s;
@@ -479,6 +512,12 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     text-decoration: none;
   }
   .act-btn:active { transform: scale(0.96); }
+  .act-btn:disabled, .act-btn.is-disabled {
+    opacity: 0.32;
+    filter: grayscale(0.6);
+    cursor: default;
+    pointer-events: none;
+  }
   .act-btn .sub { font-size: 9.5px; font-weight: 500; opacity: 0.82; }
   .btn-open { background: linear-gradient(135deg, #26304a, #192033); border-color: #3d4d75; }
   .btn-mutual { background: linear-gradient(135deg, #6d28d9, #9333ea); border-color: #a855f7; }
@@ -494,12 +533,14 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     background: #161b28;
     border: 1px solid var(--border);
     color: var(--text);
-    padding: 9px;
+    padding: 9px 6px;
+    min-height: 42px;
     border-radius: 13px;
     font-size: 12.5px;
     font-weight: 700;
     cursor: pointer;
   }
+  .nav-btn:active { transform: scale(0.97); }
   .nav-btn.keep {
     background: rgba(16, 185, 129, 0.16);
     border-color: #10b981;
@@ -525,7 +566,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     background: #141926;
     border-top: 1px solid var(--border-strong);
     border-radius: 22px 22px 0 0;
-    padding: 16px;
+    padding: 16px calc(16px + var(--safe-right)) calc(16px + var(--safe-bottom)) calc(16px + var(--safe-left));
     display: flex;
     flex-direction: column;
     gap: 11px;
@@ -535,9 +576,19 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     display: flex;
     justify-content: space-between;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
     font-size: 15px;
     font-weight: 800;
   }
+  .modal-header-tools { display: flex; flex-wrap: wrap; gap: 5px; }
+  .hint {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+  .hint.warn { color: #fcd34d; }
+  .empty-note { color: var(--muted); font-size: 12px; padding: 10px 0; }
   .modal-list {
     overflow-y: auto;
     display: flex;
@@ -549,6 +600,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
     padding: 8px 10px;
     background: #0e121b;
     border: 1px solid var(--border);
@@ -603,20 +655,20 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   <div class="topbar">
     <div class="brand">
       <div class="brand-logo">🔥</div>
-      <span>InstaSwipe</span>
-      <span class="shield-pill" onclick="openModal('privacyModal')" title="Zero-Knowledge AES-256-GCM">🔐 AES-256</span>
+      <span class="brand-name">InstaSwipe</span>
+      <button class="shield-pill" onclick="openModal('privacyModal')" title="Zero-Knowledge AES-256-GCM">🔐 AES-256</button>
     </div>
-    <div style="display:flex;gap:5px;">
-      <button class="tool-btn" onclick="openModal('uploadModal')">📥 Файлы/Папка</button>
+    <div class="topbar-tools">
+      <button class="tool-btn" onclick="openModal('uploadModal')">📥 Файлы</button>
       <button class="tool-btn" onclick="openRadarModal()">📊 Радар</button>
-      <button class="tool-btn highlight" onclick="openQueueModal()">🛒 (<span id="queueCount">0</span>)</button>
+      <button class="tool-btn highlight" onclick="openQueueModal()" title="Корзина решений">🛒 <span id="queueCount">0</span></button>
     </div>
   </div>
 
   <!-- Sub-toolbar: Smart Batch + Hide Done -->
   <div class="toolbar">
-    <button class="tool-btn" id="autoIgBtn" onclick="openAutoIgModal()" style="border-color:#10b981;color:#6ee7b7;">🤖 IG Авто: выкл</button>
-    <button class="tool-btn" id="toggleDoneBtn" onclick="toggleHideDone()">👁 Скрывать решённые: ДА</button>
+    <button class="tool-btn" id="autoIgBtn" onclick="openAutoIgModal()">🤖 IG Авто: выкл</button>
+    <button class="tool-btn" id="toggleDoneBtn" onclick="toggleHideDone()">👁 Скрывать решённые: да</button>
     <button class="tool-btn" onclick="autoSelectGhosts()">⚡ Авто-выбор призраков</button>
   </div>
 
@@ -661,7 +713,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   <!-- Progress + Undo -->
   <div class="progress-row">
     <span id="posLabel">0 / 0</span>
-    <span style="font-size:11px;">Свайп ⬅ отписка · ➡ оставить</span>
+    <span class="swipe-hint">Свайп ⬅ отписка · ➡ оставить</span>
     <button class="undo-btn" id="undoBtn" onclick="undoLastAction()" disabled>↩ Шаг назад</button>
   </div>
   <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
@@ -674,18 +726,18 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
       <div class="swipe-badge right" id="badgeRight">ОСТАВИТЬ</div>
 
       <div class="card-top-meta">
-        <span class="tie-pill ghost" id="tiePill">👻 0% Призрак</span>
-        <span style="color:var(--muted);" id="daysPill">—</span>
+        <span class="tie-pill" id="tiePill">⏳ Загрузка</span>
+        <span style="color:var(--muted);" id="daysPill"></span>
       </div>
 
       <!-- 1) Нажатие на профиль -> переносит в Инстаграм -->
       <a class="profile-link" id="profileLink" href="#" target="_blank" rel="noopener">
         <div class="avatar-ring" id="avatarRing">
           <div class="avatar" id="avatarInitials">IG</div>
-          <span class="open-ig-hint">Открыть IG ↗</span>
+          <span class="open-ig-hint" id="openIgHint">Открыть IG ↗</span>
         </div>
-        <div class="username-row" id="cardUsername">@username</div>
-        <div class="full-name" id="cardFullName"></div>
+        <div class="username-row" id="cardUsername">Загружаю сейф…</div>
+        <div class="full-name" id="cardFullName">Расшифровываю данные</div>
       </a>
 
       <div class="badges" id="cardBadges"></div>
@@ -722,15 +774,15 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
         <span>1) Открыть профиль ↗</span>
         <span class="sub">Перейти в Instagram</span>
       </a>
-      <button class="act-btn btn-mutual" onclick="decide('mutual_break')">
+      <button class="act-btn btn-mutual" id="btnMutualBreak" onclick="decide('mutual_break')">
         <span>2) Отписаться взаимно</span>
         <span class="sub">Я от него + его от меня</span>
       </button>
-      <button class="act-btn btn-unfollow-me" onclick="decide('unfollow_me')">
+      <button class="act-btn btn-unfollow-me" id="btnUnfollowMe" onclick="decide('unfollow_me')">
         <span id="btnUnfollowMeTitle">3) Отписаться самому</span>
         <span class="sub" id="btnUnfollowMeSub">Убрать из моих подписок</span>
       </button>
-      <button class="act-btn btn-remove-follower" onclick="decide('remove_follower')">
+      <button class="act-btn btn-remove-follower" id="btnRemoveFollower" onclick="decide('remove_follower')">
         <span>4) Отписать от себя</span>
         <span class="sub">Удалить из подписчиков</span>
       </button>
@@ -751,9 +803,9 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
       <span>📥 Загрузка данных Instagram</span>
       <button class="tool-btn" onclick="closeModal('uploadModal')">Закрыть ✕</button>
     </div>
-    <div style="font-size:12px;color:var(--muted);line-height:1.45;">
-      Можешь выбрать <b>целую распакованную папку</b>, <b>ZIP-архив</b> или отдельные <b>JSON-файлы</b> (либо просто скинуть файлы прямо в чат Telegram-бота).<br/>
-      🔒 Браузер отберёт только лёгкие JSON-файлы (фото и видео игнорируются), сожмёт и зашифрует их <b>AES-256-GCM</b> перед записью в Supabase.
+    <div class="hint">
+      Можешь выбрать <b>целую распакованную папку</b>, <b>ZIP-архив</b> или отдельные <b>JSON-файлы</b> (либо просто скинуть файлы прямо в чат с ботом).<br/>
+      🔒 Из папки отправляются только лёгкие JSON/CSV-файлы (фото и видео пропускаются), а сервер сжимает и шифрует данные <b>AES-256-GCM</b> перед записью в базу.
     </div>
     <div class="upload-zone">
       <div class="upload-grid">
@@ -768,7 +820,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
           <input type="file" id="filesInput" multiple accept=".zip,.json,.csv" style="display:none;" onchange="handleFileUpload(this.files)" />
         </label>
       </div>
-      <div id="uploadStatus" style="font-size:12px;color:#6ee7b7;margin-top:4px;"></div>
+      <div id="uploadStatus" class="hint" style="margin-top:4px;"></div>
     </div>
   </div>
 </div>
@@ -795,19 +847,23 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
       <span>🔐 Крипто-Щит (Zero-Knowledge)</span>
       <button class="tool-btn" onclick="closeModal('privacyModal')">Закрыть ✕</button>
     </div>
-    <div style="font-size:12px;color:var(--muted);line-height:1.45;">
-      В базе данных Supabase PostgreSQL <b>не хранится</b> твой Telegram ID, ник или открытые списки.
+    <div class="hint">
+      В базе данных <b>не хранится</b> твой Telegram ID, ник или открытые списки.
       Админ БД видит только необратимый хеш <code>blind_uid</code> и зашифрованный блоб <code>AES-256-GCM</code>:
     </div>
     <div style="font-size:11px;color:var(--muted);">Твой анонимный Blind-ID (HMAC-SHA256):</div>
     <div class="code-box" id="privBlindUid">Загрузка...</div>
-    <div style="font-size:11px;color:var(--muted);">Вид твоих данных в таблице Supabase (Ciphertext):</div>
+    <div style="font-size:11px;color:var(--muted);">Вид твоих данных в базе (Ciphertext):</div>
     <div class="code-box" id="privCipherPreview">v1.AES256GCM...</div>
-    <div style="font-size:11px;color:var(--muted);">Хранилище: <b id="privBackend" style="color:#fff;">Supabase PostgreSQL</b></div>
+    <div style="font-size:11px;color:var(--muted);">Хранилище: <b id="privBackend" style="color:#fff;">—</b></div>
 
-    <div style="display:flex;gap:6px;align-items:center;margin-top:4px;">
-      <input class="search-input" type="password" id="pinInput" placeholder="Опциональный личный PIN-ключ..." />
-      <button class="tool-btn active" onclick="applyUserPin()">🔑 Применить PIN</button>
+    <div class="hint" id="pinHint" style="margin-top:4px;"></div>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <input class="search-input" type="password" autocomplete="off" id="pinInput" placeholder="Личный PIN-код (необязательно)" />
+      <button class="tool-btn active" id="pinApplyBtn" onclick="applyUserPin()">🔑 Применить</button>
+    </div>
+    <div class="hint" style="font-size:11px;">
+      ⚠️ С PIN-кодом облачная авто-отписка не работает: сервер не знает PIN и не может расшифровать куку в фоне.
     </div>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">
       <button class="tool-btn" style="border-color:#ef4444;color:#fca5a5;" onclick="wipeMyVault()">🔥 Стереть мои данные из БД</button>
@@ -820,17 +876,17 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
   <div class="modal">
     <div class="modal-header">
       <span>🛒 Корзина решений</span>
-      <div style="display:flex;gap:5px;">
+      <div class="modal-header-tools">
         <button class="tool-btn active" onclick="openAutoIgModal()">🤖 IG Авто</button>
         <button class="tool-btn" onclick="sendExportToBot()">📩 В бот</button>
         <button class="tool-btn" onclick="exportActionsJson()">⬇ JSON</button>
         <button class="tool-btn" onclick="closeModal('queueModal')">✕</button>
       </div>
     </div>
-    <div style="font-size:11.5px;color:var(--muted);">
+    <div class="hint" style="font-size:11.5px;">
       Если подключена сессия в <b>«🤖 IG Авто»</b>, каждое решение <b>автоматически выполняется</b> на сервере Кристины (отписка / удаление подписчика).
     </div>
-    <div class="modal-list" id="queueList"></div>
+    <div class="modal-list" id="queueList" onclick="onQueueListClick(event)"></div>
   </div>
 </div>
 
@@ -844,7 +900,7 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
     <div id="autoIgStatusBox" class="code-box" style="font-family:inherit;font-size:12px;line-height:1.45;">
       Статус: не подключено
     </div>
-    <div style="font-size:11.5px;color:var(--muted);line-height:1.45;">
+    <div class="hint" style="font-size:11.5px;">
       Когда кука <code>sessionid</code> подключена, Кристина <b>мгновенно сама отписывается или удаляет подписчика</b> сразу после твоего свайпа в Mini App (а при массовом выборе — с безопасной анти-спам паузой 22–35 сек).<br/>
       🛡 Кука шифруется <b>AES-256-GCM</b> в твоём сейфе. Где взять: открой <code>instagram.com</code> на ПК → <code>F12</code> → <b>Application → Cookies</b> → скопируй <code>sessionid</code> (или отправь боту команду <code>/connectig</code>).
     </div>
@@ -865,12 +921,16 @@ MINIAPP_HTML = r"""<!DOCTYPE html>
 const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
 if (tg) {
   try { tg.ready(); tg.expand(); } catch (e) {}
+  // Интерфейс тёмный — красим шапку и фон Telegram в тот же цвет, чтобы не было светлой полосы в светлой теме
+  try { tg.setHeaderColor('#080a10'); tg.setBackgroundColor('#080a10'); } catch (e) {}
+  try { if (tg.setBottomBarColor) tg.setBottomBarColor('#080a10'); } catch (e) {}
 }
 
 let allProfiles = [];
 let summaryData = {};
 let privacyInfo = {};
-let autoIgInfo = { connected: false, ig_username: '', auto_execute: true, paused_reason: '', pending_count: 0, done_count: 0 };
+const EMPTY_AUTO_IG = { connected: false, ig_username: '', ig_ds_user_id: '', auto_execute: true, paused_reason: '', pending_count: 0, done_count: 0 };
+let autoIgInfo = { ...EMPTY_AUTO_IG };
 let pollTimer = null;
 let viewList = [];
 let currentTab = 'not_back';
@@ -880,22 +940,38 @@ let hideDecided = true;
 let randomWeights = {};
 let historyStack = [];
 let isStaticMode = false;
-let userPin = sessionStorage.getItem('instaswipe_pin') || '';
+let swipeReady = false;
+let loadState = 'loading'; // loading | ok | locked | unauthorized | error
+let userPin = '';
+try { userPin = sessionStorage.getItem('instaswipe_pin') || ''; } catch (e) {}
 const LS_KEY = 'instaswipe_actions_v2';
+const EXECUTABLE = ['unfollow_me', 'remove_follower', 'mutual_break'];
 
 const ACTION_LABELS = {
   unfollow_me: 'Отписаться самому',
-  remove_follower: 'Отписать от себя',
+  remove_follower: 'Удалить из подписчиков',
   mutual_break: 'Отписаться взаимно',
   keep: 'Оставить ♥'
 };
 
 const TIE_LABELS = {
-  ghost: '👻 0% Призрак',
+  ghost: '👻 Призрак',
   low: '🧊 Слабый контакт',
   warm: '🔥 Тёплый контакт',
   inner_circle: '💎 Близкий круг'
 };
+
+// Какие действия вообще имеют смысл на каждой вкладке
+const TAB_ACTIONS = {
+  not_back: ['unfollow_me'],
+  pending: ['unfollow_me'],
+  fans: ['remove_follower'],
+  mutual: ['unfollow_me', 'remove_follower', 'mutual_break']
+};
+
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
 
 function haptic(kind = 'light') {
   if (!tg || !tg.HapticFeedback) return;
@@ -908,6 +984,25 @@ function haptic(kind = 'light') {
   } catch (e) {}
 }
 
+// Нативные попапы Telegram (с фолбэком на alert/confirm браузера)
+function uiAlert(msg) {
+  return new Promise(resolve => {
+    if (tg && tg.showAlert) {
+      try { tg.showAlert(msg, () => resolve()); return; } catch (e) {}
+    }
+    alert(msg);
+    resolve();
+  });
+}
+function uiConfirm(msg) {
+  return new Promise(resolve => {
+    if (tg && tg.showConfirm) {
+      try { tg.showConfirm(msg, ok => resolve(!!ok)); return; } catch (e) {}
+    }
+    resolve(confirm(msg));
+  });
+}
+
 function authHeaders(extra = {}) {
   const h = { ...extra };
   if (tg && tg.initData) h['X-Telegram-Init-Data'] = tg.initData;
@@ -917,13 +1012,29 @@ function authHeaders(extra = {}) {
   return h;
 }
 
+async function apiPost(path, body) {
+  const opts = { method: 'POST', headers: authHeaders(body !== undefined ? { 'Content-Type': 'application/json' } : {}) };
+  if (body !== undefined) opts.body = JSON.stringify(body);
+  const res = await fetch(path, opts);
+  let out = {};
+  try { out = await res.json(); } catch (e) {}
+  if (res.status === 403 && out && out.locked) {
+    loadState = 'locked';
+    renderCard();
+    openModal('privacyModal');
+  }
+  return { res, out: out || {} };
+}
+
 function getLocalActions() {
   try { return JSON.parse(localStorage.getItem(LS_KEY) || '{}'); } catch (e) { return {}; }
 }
 function setLocalAction(username, action, tag = '') {
+  // Локальная копия решений нужна только в статическом режиме (без сервера)
+  if (!isStaticMode) return;
   const map = getLocalActions();
-  if (action === 'reset' || (!action && !tag)) delete map[username];
-  else map[username] = { action, tag, updated_at: new Date().toISOString() };
+  if (!action && !tag) delete map[username];
+  else map[username] = { action: action || '', tag: tag || '', updated_at: new Date().toISOString() };
   try { localStorage.setItem(LS_KEY, JSON.stringify(map)); } catch (e) {}
 }
 
@@ -932,40 +1043,55 @@ async function init() {
   if (typeof window.__STATIC_DATASET__ !== 'undefined') {
     data = window.__STATIC_DATASET__;
     isStaticMode = true;
+    loadState = 'ok';
   } else {
     try {
       const res = await fetch('/api/instaswipe/data', { headers: authHeaders() });
-      if (res.ok) data = await res.json();
+      if (res.ok) {
+        data = await res.json();
+        loadState = 'ok';
+      } else {
+        loadState = 'error';
+      }
     } catch (e) {
-      isStaticMode = true;
+      loadState = 'error';
     }
   }
 
-  if (data && data.privacy && data.privacy.locked) {
-    openModal('privacyModal');
-    alert('Сейф защищён твоим личным PIN-ключом. Введи его в окне Крипто-Щита.');
-  }
+  if (data && data.auth_error) loadState = 'unauthorized';
+  if (data && data.privacy && data.privacy.locked) loadState = 'locked';
 
   allProfiles = (data && data.profiles) ? data.profiles : [];
   summaryData = (data && data.summary) ? data.summary : {};
   privacyInfo = (data && data.privacy) ? data.privacy : {};
-  autoIgInfo = (data && data.auto_ig) ? data.auto_ig : { connected: false, pending_count: 0, done_count: 0 };
+  autoIgInfo = (data && data.auto_ig) ? data.auto_ig : { ...EMPTY_AUTO_IG };
 
-  const localMap = getLocalActions();
-  allProfiles.forEach(p => {
-    if (!p.action && localMap[p.username]) {
-      p.action = localMap[p.username].action || '';
-      p.tag = localMap[p.username].tag || p.tag || '';
-    }
-    randomWeights[p.username] = Math.random();
-  });
+  if (isStaticMode) {
+    const localMap = getLocalActions();
+    allProfiles.forEach(p => {
+      if (!p.action && localMap[p.username]) {
+        p.action = localMap[p.username].action || '';
+        p.tag = localMap[p.username].tag || p.tag || '';
+      }
+    });
+  }
+  allProfiles.forEach(p => { randomWeights[p.username] = Math.random(); });
 
   renderPrivacyInfo();
   renderAutoIgStatus();
+  updateActionButtons();
   updateCounts();
   applyFilterAndSort();
-  setupSwipe();
+  if (!swipeReady) {
+    setupSwipe();
+    swipeReady = true;
+  }
   scheduleAutoIgPoll();
+
+  if (loadState === 'locked') {
+    openModal('privacyModal');
+    await uiAlert('Сейф защищён личным PIN-кодом. Введи его в окне «🔐 AES-256».');
+  }
 }
 
 function renderAutoIgStatus() {
@@ -978,11 +1104,13 @@ function renderAutoIgStatus() {
     btn.textContent = '🤖 IG Авто: выкл';
     btn.style.borderColor = '#47557a';
     btn.style.color = '#cbd5e1';
-    box.innerHTML = '⚪ <b>Сессия Instagram не подключена.</b><br/>Вставь <code>sessionid</code> ниже или отправь <code>/connectig</code> боту Кристине.';
+    box.innerHTML = '⚪ <b>Сессия Instagram не подключена.</b><br/>Вставь <code>sessionid</code> ниже или отправь боту команду <code>/connectig</code>.';
+    if (pauseBtn) pauseBtn.textContent = '⏸ Пауза / Продолжить';
     return;
   }
 
-  const uDisp = autoIgInfo.ig_username ? `@${autoIgInfo.ig_username}` : `ID ${autoIgInfo.ig_ds_user_id || ''}`;
+  const uDisp = esc(autoIgInfo.ig_username ? `@${autoIgInfo.ig_username}` : `ID ${autoIgInfo.ig_ds_user_id || '?'}`);
+  const uDispText = autoIgInfo.ig_username ? `@${autoIgInfo.ig_username}` : 'подключено';
   const pend = autoIgInfo.pending_count || 0;
   const done = autoIgInfo.done_count || 0;
 
@@ -990,21 +1118,26 @@ function renderAutoIgStatus() {
     btn.textContent = `⚠️ IG Авто: пауза (${pend})`;
     btn.style.borderColor = '#f59e0b';
     btn.style.color = '#fde68a';
-    box.innerHTML = `⚠️ <b>Аккаунт ${uDisp} на паузе:</b><br/><code>${autoIgInfo.paused_reason}</code><br/>Выполнено: <b>${done}</b> · В очереди: <b>${pend}</b>`;
+    box.innerHTML = `⚠️ <b>Аккаунт ${uDisp} на паузе:</b><br/><code>${esc(autoIgInfo.paused_reason)}</code><br/>Выполнено: <b>${done}</b> · В очереди: <b>${pend}</b>`;
     if (pauseBtn) pauseBtn.textContent = '▶ Продолжить выполнение';
   } else if (!autoIgInfo.auto_execute) {
-    btn.textContent = `⏸ IG Авто (${uDisp})`;
+    btn.textContent = `⏸ IG Авто: пауза (${pend})`;
     btn.style.borderColor = '#f59e0b';
     btn.style.color = '#fde68a';
     box.innerHTML = `⏸ <b>Авто-выполнение приостановлено (${uDisp})</b><br/>В очереди: <b>${pend}</b> · Выполнено в IG: <b>${done}</b>`;
     if (pauseBtn) pauseBtn.textContent = '▶ Включить авто-отписку';
   } else {
-    btn.textContent = pend > 0 ? `🤖 IG Авто: ⏳${pend} | ✅${done}` : `🟢 IG Авто: ${uDisp} (✅${done})`;
+    btn.textContent = pend > 0 ? `🤖 IG Авто: ⏳${pend} · ✅${done}` : `🟢 IG Авто: ${uDispText}`;
     btn.style.borderColor = '#10b981';
     btn.style.color = '#6ee7b7';
-    box.innerHTML = `🟢 <b>Подключён ${uDisp} — Авто-отписка ВКЛ</b><br/>⏳ В очереди сейчас: <b>${pend}</b> · ✅ Выполнено в IG: <b>${done}</b>`;
+    box.innerHTML = `🟢 <b>Подключён ${uDisp} — авто-отписка включена</b><br/>⏳ В очереди: <b>${pend}</b> · ✅ Выполнено в IG: <b>${done}</b>`;
     if (pauseBtn) pauseBtn.textContent = '⏸ Поставить на паузу';
   }
+}
+
+function isModalOpen(id) {
+  const el = document.getElementById(id);
+  return !!(el && el.classList.contains('open'));
 }
 
 function scheduleAutoIgPoll() {
@@ -1012,7 +1145,7 @@ function scheduleAutoIgPoll() {
   if (isStaticMode) return;
   pollTimer = setInterval(async () => {
     if (!autoIgInfo || !autoIgInfo.connected) return;
-    if ((autoIgInfo.pending_count || 0) <= 0 && !document.getElementById('autoIgModal').classList.contains('open') && !document.getElementById('queueModal').classList.contains('open')) return;
+    if ((autoIgInfo.pending_count || 0) <= 0 && !isModalOpen('autoIgModal') && !isModalOpen('queueModal')) return;
     try {
       const res = await fetch('/api/instaswipe/data', { headers: authHeaders() });
       if (!res.ok) return;
@@ -1023,7 +1156,7 @@ function scheduleAutoIgPoll() {
       }
       if (d.profiles) {
         const statusMap = {};
-        d.profiles.forEach(pr => { statusMap[pr.username] = { exec_status: pr.exec_status || '', exec_msg: pr.exec_msg || '', action: pr.action || '' }; });
+        d.profiles.forEach(pr => { statusMap[pr.username] = { exec_status: pr.exec_status || '', exec_msg: pr.exec_msg || '' }; });
         allProfiles.forEach(p => {
           if (statusMap[p.username]) {
             p.exec_status = statusMap[p.username].exec_status;
@@ -1031,18 +1164,31 @@ function scheduleAutoIgPoll() {
           }
         });
         renderCard();
-        if (document.getElementById('queueModal').classList.contains('open')) {
-          renderQueueList();
-        }
+        if (isModalOpen('queueModal')) renderQueueList();
       }
     } catch (e) {}
   }, 4500);
 }
 
 function renderPrivacyInfo() {
-  document.getElementById('privBlindUid').textContent = privacyInfo.blind_uid || 'Локальный / GitHub Pages режим (SHA-256 скрыт)';
-  document.getElementById('privCipherPreview').textContent = privacyInfo.cipher_preview || 'v1.AES256GCM_ENCRYPTED_BLOB...';
-  document.getElementById('privBackend').textContent = privacyInfo.backend || (isStaticMode ? 'Browser LocalVault' : 'Supabase PostgreSQL');
+  document.getElementById('privBlindUid').textContent = privacyInfo.blind_uid || 'Локальный режим (без сервера)';
+  document.getElementById('privCipherPreview').textContent = privacyInfo.cipher_preview || '—';
+  document.getElementById('privBackend').textContent = privacyInfo.backend || (isStaticMode ? 'Локально в браузере' : '—');
+  const hint = document.getElementById('pinHint');
+  const btn = document.getElementById('pinApplyBtn');
+  if (loadState === 'locked') {
+    hint.className = 'hint warn';
+    hint.textContent = '🔒 Сейф заперт личным PIN-кодом. Введи PIN, чтобы открыть его.';
+    btn.textContent = '🔓 Открыть';
+  } else if (privacyInfo.has_pin) {
+    hint.className = 'hint';
+    hint.textContent = '🔑 PIN-код установлен. Введи новый, чтобы сменить, или оставь поле пустым, чтобы снять.';
+    btn.textContent = '🔑 Применить';
+  } else {
+    hint.className = 'hint';
+    hint.textContent = 'Можно добавить личный PIN: без него сейф не расшифровать даже по ссылке из бота.';
+    btn.textContent = '🔑 Установить';
+  }
 }
 
 function updateCounts() {
@@ -1061,6 +1207,15 @@ function updateCounts() {
   document.getElementById('undoBtn').disabled = historyStack.length === 0;
 }
 
+function updateActionButtons() {
+  const allowed = TAB_ACTIONS[currentTab] || [];
+  const map = { btnUnfollowMe: 'unfollow_me', btnRemoveFollower: 'remove_follower', btnMutualBreak: 'mutual_break' };
+  for (const [id, act] of Object.entries(map)) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !allowed.includes(act);
+  }
+}
+
 function setTab(tab) {
   haptic('light');
   currentTab = tab;
@@ -1074,6 +1229,7 @@ function setTab(tab) {
     titleEl.textContent = '3) Отписаться самому';
     subEl.textContent = 'Убрать из моих подписок';
   }
+  updateActionButtons();
   currentIndex = 0;
   applyFilterAndSort();
 }
@@ -1091,14 +1247,14 @@ function setSort(sortKey) {
 
 function toggleHideDone() {
   hideDecided = !hideDecided;
-  document.getElementById('toggleDoneBtn').textContent = '👁 Скрывать решённые: ' + (hideDecided ? 'ДА' : 'НЕТ');
+  document.getElementById('toggleDoneBtn').textContent = '👁 Скрывать решённые: ' + (hideDecided ? 'да' : 'нет');
   currentIndex = 0;
   updateCounts();
   applyFilterAndSort();
 }
 
 function applyFilterAndSort() {
-  const q = document.getElementById('searchInput').value.trim().toLowerCase();
+  const q = document.getElementById('searchInput').value.trim().toLowerCase().replace(/^@/, '');
   viewList = allProfiles.filter(p => {
     if (p.tab !== currentTab) return false;
     if (hideDecided && p.action) return false;
@@ -1109,14 +1265,15 @@ function applyFilterAndSort() {
     return true;
   });
 
+  const FAR = 9999999999;
   viewList.sort((a, b) => {
-    if (currentSort === 'oldest') return (a.primary_ts || 9999999999) - (b.primary_ts || 9999999999);
+    if (currentSort === 'oldest') return (a.primary_ts || FAR) - (b.primary_ts || FAR);
     if (currentSort === 'newest') return (b.primary_ts || 0) - (a.primary_ts || 0);
     if (currentSort === 'random') return (randomWeights[a.username] || 0) - (randomWeights[b.username] || 0);
-    if (currentSort === 'most_inter') return (b.interaction_score - a.interaction_score) || a.username.localeCompare(b.username);
-    if (currentSort === 'least_inter') return (a.interaction_score - b.interaction_score) || ((a.primary_ts || 9999999999) - (b.primary_ts || 9999999999));
-    if (currentSort === 'you_first') return (b.who_first === 'you' ? 1 : 0) - (a.who_first === 'you' ? 1 : 0) || (b.diff_days || 0) - (a.diff_days || 0);
-    if (currentSort === 'them_first') return (b.who_first === 'them' ? 1 : 0) - (a.who_first === 'them' ? 1 : 0) || (b.diff_days || 0) - (a.diff_days || 0);
+    if (currentSort === 'most_inter') return ((b.interaction_score || 0) - (a.interaction_score || 0)) || a.username.localeCompare(b.username);
+    if (currentSort === 'least_inter') return ((a.interaction_score || 0) - (b.interaction_score || 0)) || ((a.primary_ts || FAR) - (b.primary_ts || FAR));
+    if (currentSort === 'you_first') return ((b.who_first === 'you' ? 1 : 0) - (a.who_first === 'you' ? 1 : 0)) || ((b.diff_days || 0) - (a.diff_days || 0));
+    if (currentSort === 'them_first') return ((b.who_first === 'them' ? 1 : 0) - (a.who_first === 'them' ? 1 : 0)) || ((b.diff_days || 0) - (a.diff_days || 0));
     if (currentSort === 'az') return a.username.localeCompare(b.username);
     if (currentSort === 'private_first') return (Number(a.is_close_friend) - Number(b.is_close_friend)) || (Number(b.is_private) - Number(a.is_private));
     return 0;
@@ -1137,36 +1294,66 @@ function formatDuration(days) {
   return `${days} дн.`;
 }
 
-function renderCard() {
-  const posLabel = document.getElementById('posLabel');
-  const fill = document.getElementById('progressFill');
-  const cardBack = document.getElementById('cardBack');
+function renderEmptyCard(icon, title, subtitle, pill) {
+  document.getElementById('posLabel').textContent = '0 / 0';
+  document.getElementById('progressFill').style.width = '0%';
+  document.getElementById('cardBack').style.display = 'none';
+  document.getElementById('cardUsername').textContent = title;
+  document.getElementById('cardFullName').textContent = subtitle;
+  document.getElementById('avatarInitials').textContent = icon;
+  document.getElementById('avatarRing').classList.remove('cf');
+  document.getElementById('openIgHint').style.display = 'none';
+  document.getElementById('profileLink').removeAttribute('href');
+  document.getElementById('btnOpenProfile').classList.add('is-disabled');
+  document.getElementById('btnOpenProfile').removeAttribute('href');
+  document.getElementById('cardBadges').innerHTML = '';
+  document.querySelectorAll('.tag-chip').forEach(btn => btn.classList.remove('active'));
+  document.getElementById('statFollowed').textContent = '—';
+  document.getElementById('statFollower').textContent = '—';
+  document.getElementById('statInter').textContent = '—';
+  const tieEl = document.getElementById('tiePill');
+  tieEl.className = 'tie-pill';
+  tieEl.textContent = pill;
+  document.getElementById('daysPill').textContent = '';
+}
 
+function renderCard() {
+  if (loadState === 'loading') {
+    renderEmptyCard('…', 'Загружаю сейф…', 'Расшифровываю данные', '⏳ Загрузка');
+    return;
+  }
+  if (loadState === 'locked') {
+    renderEmptyCard('🔒', 'Сейф заперт PIN-кодом', 'Нажми «🔐 AES-256» вверху и введи свой PIN', '🔒 Заблокировано');
+    return;
+  }
+  if (loadState === 'unauthorized') {
+    renderEmptyCard('🔑', 'Нет доступа', 'Открой InstaSwipe через кнопку в чате с ботом (/insta)', '⚠️ Нет сессии');
+    return;
+  }
+  if (loadState === 'error' && allProfiles.length === 0) {
+    renderEmptyCard('⚠️', 'Сервер недоступен', 'Не удалось загрузить сейф — попробуй открыть Mini App ещё раз', '⚠️ Ошибка');
+    return;
+  }
   if (viewList.length === 0) {
-    posLabel.textContent = '0 / 0';
-    fill.style.width = '0%';
-    cardBack.style.display = 'none';
-    document.getElementById('cardUsername').textContent = 'Список пуст 🎉';
-    document.getElementById('cardFullName').textContent = 'Нет профилей по фильтру — загрузи папку/ZIP или смени вкладку';
-    document.getElementById('avatarInitials').textContent = '✓';
-    document.getElementById('cardBadges').innerHTML = '';
-    document.getElementById('statFollowed').textContent = '—';
-    document.getElementById('statFollower').textContent = '—';
-    document.getElementById('statInter').textContent = '—';
-    document.getElementById('tiePill').textContent = '✨ Готово';
-    document.getElementById('daysPill').textContent = '';
+    if (allProfiles.length === 0) {
+      renderEmptyCard('📥', 'Сейф пока пуст', 'Нажми «📥 Файлы» и выбери ZIP/папку выгрузки или скинь архив боту в чат', '📭 Нет данных');
+    } else {
+      renderEmptyCard('✓', 'Здесь всё разобрано 🎉', 'Нет профилей по фильтру — смени вкладку или поиск', '✨ Готово');
+    }
     return;
   }
 
-  cardBack.style.display = viewList.length > 1 ? 'block' : 'none';
+  document.getElementById('cardBack').style.display = viewList.length > 1 ? 'block' : 'none';
+  document.getElementById('openIgHint').style.display = '';
+  document.getElementById('btnOpenProfile').classList.remove('is-disabled');
   const p = viewList[currentIndex];
-  posLabel.textContent = `${currentIndex + 1} из ${viewList.length}`;
-  fill.style.width = `${((currentIndex + 1) / viewList.length) * 100}%`;
+  document.getElementById('posLabel').textContent = `${currentIndex + 1} из ${viewList.length}`;
+  document.getElementById('progressFill').style.width = `${((currentIndex + 1) / viewList.length) * 100}%`;
 
-  const tier = p.tie_tier || 'ghost';
+  const tier = TIE_LABELS[p.tie_tier] ? p.tie_tier : 'ghost';
   const tieEl = document.getElementById('tiePill');
   tieEl.className = 'tie-pill ' + tier;
-  tieEl.textContent = `${TIE_LABELS[tier] || '👻 Призрак'} (${p.interaction_score || 0}%)`;
+  tieEl.textContent = `${TIE_LABELS[tier]} · ${p.interaction_score || 0}%`;
 
   document.getElementById('daysPill').textContent = p.days_ago ? `⏱ ${formatDuration(p.days_ago)}` : '';
 
@@ -1176,8 +1363,9 @@ function renderCard() {
 
   document.getElementById('cardUsername').textContent = '@' + p.username + (p.is_verified ? ' ☑' : '');
   document.getElementById('cardFullName').textContent = p.full_name || '';
-  document.getElementById('profileLink').href = p.link;
-  document.getElementById('btnOpenProfile').href = p.link;
+  const link = p.link || `https://www.instagram.com/${encodeURIComponent(p.username)}/`;
+  document.getElementById('profileLink').href = link;
+  document.getElementById('btnOpenProfile').href = link;
 
   const badges = [];
   if (p.tab === 'mutual') badges.push('<span class="badge mutual">Взаимная подписка</span>');
@@ -1188,15 +1376,15 @@ function renderCard() {
   if (p.is_private) badges.push('<span class="badge">🔒 Приватный</span>');
   if (p.was_unfollowed_before) badges.push('<span class="badge">🔄 Раньше отписывался</span>');
 
-  if (p.who_first === 'you') badges.push(`<span class="badge">🤝 Ты первым (+${p.diff_days} дн.)</span>`);
-  else if (p.who_first === 'them') badges.push(`<span class="badge cf">✨ Он первым (+${p.diff_days} дн.)</span>`);
-  else if (p.who_first === 'same_day') badges.push('<span class="badge cf">⚡ Взаимно в 1 день</span>');
+  if (p.who_first === 'you') badges.push(`<span class="badge">🤝 Ты первым (+${Number(p.diff_days) || 0} дн.)</span>`);
+  else if (p.who_first === 'them') badges.push(`<span class="badge cf">✨ Он первым (+${Number(p.diff_days) || 0} дн.)</span>`);
+  else if (p.who_first === 'same_day') badges.push('<span class="badge cf">⚡ Взаимно в один день</span>');
 
-  if (p.tag) badges.push(`<span class="badge cf">🏷 ${p.tag}</span>`);
-  if (p.action) badges.push(`<span class="badge action-tag">Решение: ${ACTION_LABELS[p.action] || p.action}</span>`);
+  if (p.tag) badges.push(`<span class="badge cf">🏷 ${esc(p.tag)}</span>`);
+  if (p.action) badges.push(`<span class="badge action-tag">Решение: ${esc(ACTION_LABELS[p.action] || p.action)}</span>`);
   if (p.exec_status === 'done') badges.push('<span class="badge cf">✅ Выполнено в IG</span>');
-  else if (p.exec_status === 'pending' && autoIgInfo.connected) badges.push('<span class="badge pending">⏳ В очереди IG...</span>');
-  else if (p.exec_status === 'error') badges.push('<span class="badge not_back">⚠️ Ошибка IG</span>');
+  else if (p.exec_status === 'pending' && autoIgInfo.connected) badges.push('<span class="badge pending">⏳ В очереди IG…</span>');
+  else if (p.exec_status === 'error') badges.push(`<span class="badge not_back" title="${esc(p.exec_msg || '')}">⚠️ Ошибка IG</span>`);
   document.getElementById('cardBadges').innerHTML = badges.join('');
 
   document.querySelectorAll('.tag-chip').forEach(btn => {
@@ -1208,34 +1396,35 @@ function renderCard() {
   document.getElementById('statInter').textContent = `${p.interaction_score || 0}%`;
 }
 
-async function decide(action, customTag = null) {
-  if (viewList.length === 0) return;
-  const p = viewList[currentIndex];
-  historyStack.push({ username: p.username, prevAction: p.action || '', prevTag: p.tag || '' });
-
-  p.action = action === 'reset' ? '' : action;
-  if (customTag !== null) p.tag = customTag;
-  if (['unfollow_me', 'remove_follower', 'mutual_break'].includes(p.action)) {
-    p.exec_status = 'pending';
-  } else if (!p.action) {
-    p.exec_status = '';
-  }
-  setLocalAction(p.username, p.action, p.tag);
-
-  haptic(action === 'keep' ? 'success' : 'medium');
-
-  if (!isStaticMode) {
-    fetch('/api/instaswipe/action', {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ username: p.username, action: p.action, tag: p.tag || '' })
-    }).then(r => r.json()).then(out => {
+function sendAction(p) {
+  if (isStaticMode) return;
+  apiPost('/api/instaswipe/action', { username: p.username, action: p.action || '', tag: p.tag || '' })
+    .then(({ out }) => {
       if (out && out.auto_ig) {
         autoIgInfo = out.auto_ig;
         renderAutoIgStatus();
       }
-    }).catch(() => {});
+    })
+    .catch(() => {});
+}
+
+function decide(action, customTag = null) {
+  if (viewList.length === 0) return;
+  const p = viewList[currentIndex];
+  if (EXECUTABLE.includes(action) && !(TAB_ACTIONS[p.tab] || []).includes(action)) return;
+  historyStack.push({ username: p.username, prevAction: p.action || '', prevTag: p.tag || '', prevExec: p.exec_status || '' });
+
+  const prevAction = p.action || '';
+  p.action = action === 'reset' ? '' : action;
+  if (customTag !== null) p.tag = customTag;
+  if (EXECUTABLE.includes(p.action)) {
+    if (!(prevAction === p.action && p.exec_status === 'done')) p.exec_status = 'pending';
+  } else {
+    p.exec_status = '';
   }
+  setLocalAction(p.username, p.action, p.tag);
+  haptic(action === 'keep' ? 'success' : 'medium');
+  sendAction(p);
 
   updateCounts();
   if (hideDecided && p.action) {
@@ -1259,20 +1448,16 @@ function undoLastAction() {
   haptic('light');
   const last = historyStack.pop();
   const p = allProfiles.find(x => x.username === last.username);
-  if (!p) return;
+  if (!p) { updateCounts(); return; }
   p.action = last.prevAction;
   p.tag = last.prevTag;
-  setLocalAction(p.username, p.action || 'reset', p.tag);
+  p.exec_status = last.prevExec || '';
+  setLocalAction(p.username, p.action, p.tag);
+  sendAction(p);
 
-  if (!isStaticMode) {
-    fetch('/api/instaswipe/action', {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ username: p.username, action: p.action || 'reset', tag: p.tag || '' })
-    }).catch(() => {});
-  }
   updateCounts();
-  applyFilterAndSort();
+  if (p.tab !== currentTab) setTab(p.tab);
+  else applyFilterAndSort();
   const idx = viewList.findIndex(x => x.username === last.username);
   if (idx >= 0) {
     currentIndex = idx;
@@ -1290,26 +1475,28 @@ async function autoSelectGhosts() {
     (p.tie_tier === 'ghost' || (p.interaction_score || 0) === 0)
   );
   if (candidates.length === 0) {
-    alert('Нет необработанных призраков во вкладке «Не взаимно»!');
+    await uiAlert('Нет необработанных призраков во вкладке «Не взаимно».');
     return;
   }
-  if (!confirm(`Найдено ${candidates.length} невзаимных профилей с 0% интеракций (не из близких друзей). Отметить их всех на отписку в корзину?`)) {
-    return;
-  }
+  const ok = await uiConfirm(`Найдено ${candidates.length} невзаимных профилей без контакта (не из близких друзей). Отметить их всех на отписку?`);
+  if (!ok) return;
   haptic('warning');
   const usernames = candidates.map(c => c.username);
   candidates.forEach(c => {
-    historyStack.push({ username: c.username, prevAction: '', prevTag: '' });
+    historyStack.push({ username: c.username, prevAction: '', prevTag: '', prevExec: c.exec_status || '' });
     c.action = 'unfollow_me';
+    c.exec_status = 'pending';
     setLocalAction(c.username, 'unfollow_me', '');
   });
 
   if (!isStaticMode) {
-    await fetch('/api/instaswipe/batch_action', {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ usernames, action: 'unfollow_me' })
-    }).catch(() => {});
+    try {
+      const { out } = await apiPost('/api/instaswipe/batch_action', { usernames, action: 'unfollow_me' });
+      if (out && out.auto_ig) {
+        autoIgInfo = out.auto_ig;
+        renderAutoIgStatus();
+      }
+    } catch (e) {}
   }
   updateCounts();
   applyFilterAndSort();
@@ -1337,8 +1524,17 @@ function setupSwipe() {
   const bRight = document.getElementById('badgeRight');
   let startX = 0, startY = 0, dx = 0, dragging = false;
 
+  const resetCard = () => {
+    dragging = false;
+    card.classList.remove('swiping');
+    bLeft.style.opacity = 0;
+    bRight.style.opacity = 0;
+    card.style.transform = '';
+  };
+
   card.addEventListener('pointerdown', e => {
     if (e.target.closest('a') || e.target.closest('button')) return;
+    if (viewList.length === 0) return;
     dragging = true;
     startX = e.clientX;
     startY = e.clientY;
@@ -1358,11 +1554,7 @@ function setupSwipe() {
 
   window.addEventListener('pointerup', () => {
     if (!dragging) return;
-    dragging = false;
-    card.classList.remove('swiping');
-    bLeft.style.opacity = 0;
-    bRight.style.opacity = 0;
-    card.style.transform = '';
+    resetCard();
     if (dx < -95) {
       const defAct = currentTab === 'fans' ? 'remove_follower' : (currentTab === 'mutual' ? 'mutual_break' : 'unfollow_me');
       decide(defAct);
@@ -1370,6 +1562,9 @@ function setupSwipe() {
       decide('keep');
     }
   });
+
+  // Если жест перехватил скролл или система — возвращаем карточку на место
+  window.addEventListener('pointercancel', () => { if (dragging) resetCard(); });
 }
 
 /* Modals */
@@ -1378,26 +1573,27 @@ function closeModal(id) { document.getElementById(id).classList.remove('open'); 
 
 function openRadarModal() {
   const s = summaryData || {};
+  const num = v => esc(v ?? 0);
   const grid = document.getElementById('radarGrid');
   grid.innerHTML = `
     <div class="radar-card">
       <span class="stat-label">Индекс взаимности</span>
-      <span class="radar-big" style="color:#6ee7b7;">${s.reciprocity_rate ?? 0}%</span>
-      <span style="font-size:11px;color:var(--muted);">${s.mutual_count ?? 0} из ${s.total_following ?? 0} взаимны</span>
+      <span class="radar-big" style="color:#6ee7b7;">${num(s.reciprocity_rate)}%</span>
+      <span style="font-size:11px;color:var(--muted);">${num(s.mutual_count)} из ${num(s.total_following)} взаимны</span>
     </div>
     <div class="radar-card">
       <span class="stat-label">Карма подписок</span>
-      <span class="radar-big" style="color:#93c5fd;">${s.follower_ratio ?? 0}x</span>
-      <span style="font-size:11px;color:var(--muted);">${s.total_followers ?? 0} подп. / ${s.total_following ?? 0} подписок</span>
+      <span class="radar-big" style="color:#93c5fd;">${num(s.follower_ratio)}x</span>
+      <span style="font-size:11px;color:var(--muted);">${num(s.total_followers)} подписчиков / ${num(s.total_following)} подписок</span>
     </div>
     <div class="radar-card">
-      <span class="stat-label">👻 Призраки (0%)</span>
-      <span class="radar-big" style="color:#fda4af;">${s.ghosts_count ?? 0}</span>
-      <span style="font-size:11px;color:var(--muted);">Кандидаты на отписку</span>
+      <span class="stat-label">👻 Призраки</span>
+      <span class="radar-big" style="color:#fda4af;">${num(s.ghosts_count)}</span>
+      <span style="font-size:11px;color:var(--muted);">Невзаимные без контакта</span>
     </div>
     <div class="radar-card">
       <span class="stat-label">⏳ Висящие заявки</span>
-      <span class="radar-big" style="color:#fde68a;">${s.pending_count ?? 0}</span>
+      <span class="radar-big" style="color:#fde68a;">${num(s.pending_count)}</span>
       <span style="font-size:11px;color:var(--muted);">Не приняли запрос</span>
     </div>
   `;
@@ -1406,19 +1602,19 @@ function openRadarModal() {
   const oldest = s.oldest_not_back || [];
   oldList.innerHTML = oldest.length ? oldest.map(o => `
     <div class="queue-item">
-      <span><strong>@${o.username}</strong></span>
-      <span style="color:var(--muted);font-size:11.5px;">с ${o.date} (${o.days} дн.)</span>
+      <span><strong>@${esc(o.username)}</strong></span>
+      <span style="color:var(--muted);font-size:11.5px;">с ${esc(o.date)} (${esc(o.days)} дн.)</span>
     </div>
-  `).join('') : '<div style="color:var(--muted);font-size:12px;">Нет данных о датах</div>';
+  `).join('') : '<div class="empty-note">Нет данных о датах</div>';
 
   const pendList = document.getElementById('radarPendingList');
   const pend = s.oldest_pending || [];
   pendList.innerHTML = pend.length ? pend.map(o => `
     <div class="queue-item">
-      <span><strong>@${o.username}</strong></span>
-      <span style="color:#fde68a;font-size:11.5px;">ждёт ${o.days} дн. (с ${o.date})</span>
+      <span><strong>@${esc(o.username)}</strong></span>
+      <span style="color:#fde68a;font-size:11.5px;">ждёт ${esc(o.days)} дн. (с ${esc(o.date)})</span>
     </div>
-  `).join('') : '<div style="color:var(--muted);font-size:12px;">Нет висящих заявок</div>';
+  `).join('') : '<div class="empty-note">Нет висящих заявок</div>';
 
   openModal('radarModal');
 }
@@ -1427,24 +1623,29 @@ function renderQueueList() {
   const list = document.getElementById('queueList');
   const chosen = allProfiles.filter(p => p.action && p.action !== 'keep');
   if (chosen.length === 0) {
-    list.innerHTML = '<div style="color:var(--muted);padding:12px 0;">Пока никого не выбрано</div>';
-  } else {
-    list.innerHTML = chosen.map(p => {
-      let stBadge = '';
-      if (p.exec_status === 'done') stBadge = `<span style="color:#6ee7b7;font-size:11px;font-weight:700;">✅ ${p.exec_msg || 'Выполнено в IG'}</span>`;
-      else if (p.exec_status === 'pending' && autoIgInfo.connected) stBadge = '<span style="color:#fde68a;font-size:11px;font-weight:700;">⏳ В очереди IG...</span>';
-      else if (p.exec_status === 'error') stBadge = `<span style="color:#fda4af;font-size:11px;font-weight:700;">⚠️ Ошибка (${p.exec_msg || 'не удалось'})</span>`;
-      return `
+    list.innerHTML = '<div class="empty-note">Пока никого не выбрано — свайпни карточку влево или нажми кнопку действия.</div>';
+    return;
+  }
+  list.innerHTML = chosen.map(p => {
+    let stBadge = '';
+    if (p.exec_status === 'done') stBadge = `<span style="color:#6ee7b7;font-size:11px;font-weight:700;">✅ ${esc(p.exec_msg || 'Выполнено в IG')}</span>`;
+    else if (p.exec_status === 'pending' && autoIgInfo.connected) stBadge = '<span style="color:#fde68a;font-size:11px;font-weight:700;">⏳ В очереди IG…</span>';
+    else if (p.exec_status === 'error') stBadge = `<span style="color:#fda4af;font-size:11px;font-weight:700;">⚠️ Ошибка (${esc(p.exec_msg || 'не удалось')})</span>`;
+    return `
       <div class="queue-item">
-        <div>
-          <strong>@${p.username}</strong> ${stBadge}
-          <div style="font-size:11px;color:var(--muted);">${ACTION_LABELS[p.action] || p.action}</div>
+        <div style="min-width:0;overflow-wrap:anywhere;">
+          <strong>@${esc(p.username)}</strong> ${stBadge}
+          <div style="font-size:11px;color:var(--muted);">${esc(ACTION_LABELS[p.action] || p.action)}</div>
         </div>
-        <button class="tool-btn" onclick="resetAction('${p.username}')">Отменить</button>
+        <button class="tool-btn" data-reset="${esc(p.username)}">Отменить</button>
       </div>
     `;
-    }).join('');
-  }
+  }).join('');
+}
+
+function onQueueListClick(e) {
+  const btn = e.target.closest('[data-reset]');
+  if (btn) resetAction(btn.getAttribute('data-reset'));
 }
 
 function openQueueModal() {
@@ -1461,18 +1662,13 @@ async function connectIgCookieFromApp() {
   const inp = document.getElementById('igCookieInput');
   const val = (inp.value || '').trim();
   if (!val) {
-    alert('Вставь значение куки sessionid из браузера (instagram.com).');
+    await uiAlert('Вставь значение куки sessionid из браузера (instagram.com).');
     return;
   }
   const box = document.getElementById('autoIgStatusBox');
-  box.innerHTML = '🔐 Проверяю сессию в Instagram и шифрую AES-256-GCM...';
+  box.innerHTML = '🔐 Проверяю сессию в Instagram и шифрую AES-256-GCM…';
   try {
-    const res = await fetch('/api/instaswipe/connect_cookie', {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ cookie: val })
-    });
-    const out = await res.json();
+    const { res, out } = await apiPost('/api/instaswipe/connect_cookie', { cookie: val });
     if (res.ok && out.ok) {
       haptic('success');
       inp.value = '';
@@ -1482,95 +1678,93 @@ async function connectIgCookieFromApp() {
     } else {
       haptic('error');
       const msg = (out.result && out.result.message) || out.error || 'Не удалось подключить sessionid';
-      box.innerHTML = `❌ <b>Ошибка:</b> <code>${msg}</code>`;
+      box.innerHTML = `❌ <b>Ошибка:</b> <code>${esc(msg)}</code>`;
     }
   } catch (e) {
     box.innerHTML = '❌ Ошибка соединения с сервером Кристины.';
   }
 }
 
+async function postToggleAuto(body) {
+  try {
+    const { out } = await apiPost('/api/instaswipe/toggle_auto', body);
+    if (out && out.auto_ig) {
+      autoIgInfo = out.auto_ig;
+      renderAutoIgStatus();
+      return true;
+    }
+    if (out && out.error) await uiAlert('⚠️ ' + out.error);
+  } catch (e) {
+    await uiAlert('❌ Ошибка соединения с сервером Кристины.');
+  }
+  return false;
+}
+
 async function triggerRunCartNow() {
   if (!autoIgInfo || !autoIgInfo.connected) {
-    alert('Сначала подключи куку sessionid выше!');
+    await uiAlert('Сначала подключи куку sessionid.');
     return;
   }
-  const res = await fetch('/api/instaswipe/toggle_auto', {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ auto_execute: true, run_cart_now: true })
-  });
-  const out = await res.json();
-  if (out && out.auto_ig) {
-    haptic('success');
-    autoIgInfo = out.auto_ig;
-    renderAutoIgStatus();
-  }
+  if (await postToggleAuto({ auto_execute: true, run_cart_now: true })) haptic('success');
 }
 
 async function toggleAutoIgPause() {
   if (!autoIgInfo || !autoIgInfo.connected) return;
-  const nextState = (autoIgInfo.paused_reason || !autoIgInfo.auto_execute) ? true : false;
-  const res = await fetch('/api/instaswipe/toggle_auto', {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ auto_execute: nextState })
-  });
-  const out = await res.json();
-  if (out && out.auto_ig) {
-    haptic('light');
-    autoIgInfo = out.auto_ig;
-    renderAutoIgStatus();
-  }
+  const nextState = !!(autoIgInfo.paused_reason || !autoIgInfo.auto_execute);
+  if (await postToggleAuto({ auto_execute: nextState })) haptic('light');
 }
 
 async function disconnectIgCookieFromApp() {
-  if (!confirm('Отключить авто-отписку и стереть зашифрованную куку sessionid из сейфа?')) return;
-  const res = await fetch('/api/instaswipe/disconnect_cookie', {
-    method: 'POST',
-    headers: authHeaders()
-  });
-  const out = await res.json();
-  if (out && out.auto_ig) {
-    autoIgInfo = out.auto_ig;
-    renderAutoIgStatus();
+  if (!(await uiConfirm('Отключить авто-отписку и стереть зашифрованную куку sessionid из сейфа?'))) return;
+  try {
+    const { out } = await apiPost('/api/instaswipe/disconnect_cookie');
+    if (out && out.auto_ig) {
+      autoIgInfo = out.auto_ig;
+      renderAutoIgStatus();
+    }
+  } catch (e) {
+    await uiAlert('❌ Ошибка соединения с сервером Кристины.');
   }
 }
 
-async function resetAction(username) {
+function resetAction(username) {
   const p = allProfiles.find(x => x.username === username);
-  if (p) p.action = '';
-  setLocalAction(username, 'reset');
-  if (!isStaticMode) {
-    await fetch('/api/instaswipe/action', {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ username, action: 'reset' })
-    }).catch(() => {});
-  }
+  if (!p) return;
+  historyStack.push({ username: p.username, prevAction: p.action || '', prevTag: p.tag || '', prevExec: p.exec_status || '' });
+  p.action = '';
+  p.exec_status = '';
+  setLocalAction(username, '', p.tag || '');
+  sendAction(p);
   updateCounts();
   applyFilterAndSort();
-  openQueueModal();
+  renderQueueList();
 }
 
 /* Upload Folder / ZIP / JSON right from Mini App */
 async function handleFileUpload(fileList) {
   if (!fileList || fileList.length === 0) return;
   const statusEl = document.getElementById('uploadStatus');
+  const setStatus = (text, kind) => {
+    statusEl.textContent = text;
+    statusEl.style.color = kind === 'ok' ? '#6ee7b7' : (kind === 'err' ? '#fda4af' : 'var(--muted)');
+  };
 
-  // Отбираем только .json, .zip и .csv (пропускаем тяжелые фото/видео из папки выгрузки!)
+  // Отбираем только .json, .zip и .csv (пропускаем тяжёлые фото/видео из папки выгрузки)
   const validFiles = [];
   for (const f of fileList) {
     const n = f.name.toLowerCase();
-    if (n.endsWith('.json') || n.endsWith('.zip') || n.endsWith('.csv')) {
-      validFiles.push(f);
-    }
+    if (n.endsWith('.json') || n.endsWith('.zip') || n.endsWith('.csv')) validFiles.push(f);
   }
   if (validFiles.length === 0) {
-    statusEl.textContent = '⚠ В выбранной папке не найдено .json или .zip файлов.';
+    setStatus('⚠️ Среди выбранного нет файлов .json, .zip или .csv.', 'err');
+    return;
+  }
+  if (isStaticMode) {
+    setStatus('⚠️ В локальном режиме загрузка недоступна — скинь файлы боту в чат.', 'err');
     return;
   }
 
-  statusEl.textContent = `🔐 Шифрование и отправка ${validFiles.length} файлов...`;
+  setStatus(`🔐 Отправляю и шифрую файлов: ${validFiles.length}…`);
   const formData = new FormData();
   for (const f of validFiles) {
     formData.append('files', f, f.webkitRelativePath || f.name);
@@ -1582,45 +1776,100 @@ async function handleFileUpload(fileList) {
       headers: authHeaders(),
       body: formData
     });
-    const out = await res.json();
+    let out = {};
+    try { out = await res.json(); } catch (e) {}
     if (res.ok && out.ok) {
       haptic('success');
-      statusEl.textContent = `✅ Зашифровано в БД! Распознано файлов: ${out.recognized_count}, профилей: ${out.total_profiles}`;
+      setStatus(`✅ Зашифровано и сохранено! Распознано файлов: ${out.recognized_count}, профилей: ${out.total_profiles}`, 'ok');
       await init();
-      setTimeout(() => closeModal('uploadModal'), 1200);
+      setTimeout(() => closeModal('uploadModal'), 1400);
     } else {
-      statusEl.textContent = '⚠ Ошибка: ' + (out.error || 'не удалось загрузить');
+      haptic('error');
+      setStatus('⚠️ ' + (out.error || 'Не удалось загрузить файлы'), 'err');
     }
   } catch (e) {
-    statusEl.textContent = '⚠ Сервер недоступен (в статическом режиме GitHub Pages скидывай файлы в Telegram-бота).';
+    setStatus('⚠️ Сервер недоступен. Попробуй скинуть файлы боту прямо в чат.', 'err');
+  } finally {
+    document.getElementById('folderInput').value = '';
+    document.getElementById('filesInput').value = '';
   }
 }
 
 async function applyUserPin() {
-  userPin = document.getElementById('pinInput').value.trim();
-  sessionStorage.setItem('instaswipe_pin', userPin);
-  if (!isStaticMode) {
-    await fetch('/api/instaswipe/set_pin', {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ pin: userPin })
-    }).catch(() => {});
+  const entered = document.getElementById('pinInput').value.trim();
+  const savePin = v => { try { sessionStorage.setItem('instaswipe_pin', v); } catch (e) {} };
+
+  if (isStaticMode) {
+    await uiAlert('PIN-код работает только с сервером Кристины.');
+    return;
   }
+
+  // 1) Сейф заперт: введённый PIN — это ключ для ОТКРЫТИЯ, ничего не перешифровываем
+  if (loadState === 'locked') {
+    if (!entered) return;
+    userPin = entered;
+    savePin(userPin);
+    await init();
+    if (loadState === 'locked') {
+      haptic('error');
+      await uiAlert('❌ Неверный PIN-код.');
+    } else {
+      haptic('success');
+      document.getElementById('pinInput').value = '';
+      closeModal('privacyModal');
+    }
+    return;
+  }
+
+  // 2) Сейф открыт: устанавливаем / меняем / снимаем PIN (перешифровка старым → новым ключом)
+  try {
+    const { res, out } = await apiPost('/api/instaswipe/set_pin', { pin: entered, old_pin: userPin });
+    if (!res.ok || !out.ok) {
+      haptic('error');
+      await uiAlert('⚠️ ' + (out.error || 'Не удалось сменить PIN-код'));
+      return;
+    }
+  } catch (e) {
+    await uiAlert('❌ Ошибка соединения с сервером Кристины.');
+    return;
+  }
+  userPin = entered;
+  savePin(userPin);
+  document.getElementById('pinInput').value = '';
+  haptic('success');
   await init();
-  alert(userPin ? '🔑 Личный PIN-ключ применён! Сейф перешифрован.' : 'PIN-ключ снят.');
+  await uiAlert(userPin ? '🔑 PIN-код установлен, сейф перешифрован.' : 'PIN-код снят.');
 }
 
 async function wipeMyVault() {
-  if (!confirm('Точно удалить все твои зашифрованные данные из базы Supabase PostgreSQL? Это действие необратимо.')) return;
-  localStorage.removeItem(LS_KEY);
+  if (!(await uiConfirm('Точно удалить все твои зашифрованные данные из базы? Это действие необратимо.'))) return;
+  try { localStorage.removeItem(LS_KEY); } catch (e) {}
   if (!isStaticMode) {
-    await fetch('/api/instaswipe/wipe', { method: 'POST', headers: authHeaders() }).catch(() => {});
+    try {
+      const { res } = await apiPost('/api/instaswipe/wipe');
+      if (!res.ok) {
+        await uiAlert('⚠️ Не удалось стереть данные. Попробуй ещё раз.');
+        return;
+      }
+    } catch (e) {
+      await uiAlert('❌ Ошибка соединения с сервером Кристины.');
+      return;
+    }
   }
   allProfiles = [];
+  summaryData = {};
+  historyStack = [];
+  autoIgInfo = { ...EMPTY_AUTO_IG };
+  userPin = '';
+  try { sessionStorage.removeItem('instaswipe_pin'); } catch (e) {}
+  loadState = 'ok';
+  privacyInfo = {};
+  renderPrivacyInfo();
+  renderAutoIgStatus();
   updateCounts();
   applyFilterAndSort();
   closeModal('privacyModal');
-  alert('🔥 Все твои данные полностью стёрты из базы данных.');
+  await uiAlert('🔥 Все твои данные полностью стёрты из базы данных.');
 }
 
 async function sendExportToBot() {
@@ -1628,13 +1877,16 @@ async function sendExportToBot() {
     exportActionsJson();
     return;
   }
-  const res = await fetch('/api/instaswipe/send_export_to_bot', { method: 'POST', headers: authHeaders() });
-  const data = await res.json();
-  if (data.ok) {
-    haptic('success');
-    alert('📩 Готово! Бот отправил тебе файлы tinder_actions.json и unfollow_candidates.csv прямо в чат Telegram.');
-  } else {
-    exportActionsJson();
+  try {
+    const { out } = await apiPost('/api/instaswipe/send_export_to_bot');
+    if (out.ok) {
+      haptic('success');
+      await uiAlert('📩 Готово! Файлы tinder_actions.json и unfollow_candidates.csv отправлены тебе в чат с ботом.');
+      return;
+    }
+    await uiAlert('⚠️ ' + (out.error || 'Не удалось отправить файлы в бот'));
+  } catch (e) {
+    await uiAlert('❌ Ошибка соединения с сервером Кристины.');
   }
 }
 

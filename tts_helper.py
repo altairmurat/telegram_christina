@@ -5,13 +5,12 @@ tts_helper.py
 с использованием сверхреалистичной нейросетевой модели Google Gemini 3.8 Flash TTS.
 
 - Первичный голос: Leda (встроенный студийный голос Google: молодая, милая 20-летняя девушка с естественной русской речью, быстрый отклик ~7 сек)
-- Поддержка кастомного голоса через env GEMINI_VOICE_ID (с автоматическим откатом на Leda при недоступности)
-- Конвертация: WAV -> OGG Opus через soundfile для нативной поддержки голосовых в Telegram
+- Другой голос Gemini можно задать через env GEMINI_VOICE_NAME
+- Конвертация: WAV/MP3 -> OGG Opus через soundfile для нативной поддержки голосовых в Telegram
 - Резервный движок: edge-tts при отсутствии сети или квоты
-- Порог срабатывания:
-  * Длинные ответы (>= 130 символов)
-  * Запросы на рассказ / анекдот / голосовое (ключевые слова: анекдот, расскажи, голос, гс, скажи)
-  * Короткие реплики (< 130 символов) отправляются быстрым живым текстом.
+- Голосовое отправляется только если в запросе пользователя есть явная просьба / ключевые слова
+  (гс, голосовое, озвучь, анекдот, расскажи, скажи и т.п.) — см. is_long_for_voice();
+  иначе ответ уходит обычным текстом.
 """
 
 import os
@@ -82,7 +81,7 @@ def is_long_for_voice(text: str, user_text: str = "", threshold: int = LONG_TEXT
 
 
 def _wav_to_ogg_opus(wav_bytes: bytes) -> bytes:
-    """Синхронная конвертация WAV PCM в нативный OGG Opus через soundfile."""
+    """Синхронная конвертация WAV PCM (или MP3, если libsndfile >= 1.1) в нативный OGG Opus через soundfile."""
     data, samplerate = sf.read(io.BytesIO(wav_bytes))
     buf = io.BytesIO()
     sf.write(buf, data, samplerate, format="OGG", subtype="OPUS")
@@ -149,7 +148,14 @@ async def generate_edge_voice_bytes(
         async for chunk in communicate.stream():
             if chunk.get("type") == "audio":
                 audio_stream.extend(chunk.get("data", b""))
-        return bytes(audio_stream) if audio_stream else None
+        if not audio_stream:
+            return None
+        # Edge TTS отдаёт MP3, а голосовое Telegram ожидает OGG Opus — пробуем сконвертировать
+        try:
+            return await asyncio.to_thread(_wav_to_ogg_opus, bytes(audio_stream))
+        except Exception as conv_err:
+            print(f"[TTS] Не удалось сконвертировать MP3 Edge TTS в OGG ({conv_err}), отправляю MP3 как есть")
+            return bytes(audio_stream)
     except Exception as e:
         print(f"[TTS] Ошибка резервного Edge TTS: {e}")
         return None
@@ -187,9 +193,9 @@ async def generate_voice_bytes(text: str) -> bytes | None:
 async def send_response_smart(client, event, ans: str, threshold: int = LONG_TEXT_VOICE_THRESHOLD, user_text: str = ""):
     """
     Умная отправка ответа пользователю:
-    - Если ответ короткий (< 130 символов) -> отправляет компактный текст в виде аккуратных реплик.
-    - Если ответ длинный (>= 130 символов) или запрос на голос/анекдот -> отправляет ГОЛОСОВОЕ СООБЩЕНИЕ (ГС) живым девичьим голосом,
+    - Если пользователь явно попросил голос (см. is_long_for_voice) -> отправляет ГОЛОСОВОЕ СООБЩЕНИЕ (ГС) живым девичьим голосом,
       НЕ отправляя перед ним простыню текста.
+    - Иначе -> отправляет текст аккуратными репликами.
     - Если в ответе был код (```...```), он аккуратно отправляется текстом под ГС.
     - При любой сетевой ошибке генерации речи мягко откатывается на текстовую отправку.
     """
@@ -216,7 +222,7 @@ async def send_response_smart(client, event, ans: str, threshold: int = LONG_TEX
 
             if voice_data:
                 voice_buf = io.BytesIO(voice_data)
-                voice_buf.name = "voice.ogg"
+                voice_buf.name = "voice.ogg" if voice_data[:4] == b"OggS" else "voice.mp3"
 
                 await client.send_file(
                     chat_id,

@@ -16,3 +16,5 @@ google-api-python-client
 edge-tts
 soundfile
 python-multipart
+pydantic>=2
+tzdata

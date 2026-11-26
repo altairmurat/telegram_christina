@@ -233,7 +233,24 @@ def ingest_single_json(raw_state: Dict[str, Any], filename: str, data: Any) -> O
             recognized = "comments"
         elif "string_list_data" in first:
             entries = extract_entries_from_ig_list(data)
-            if "following" in fname and "follower" not in fname:
+            if "unfollow" in fname:
+                hist_unf = set(raw_state.get("history_unfollowed", []))
+                for u, _ in entries:
+                    hist_unf.add(u.lower())
+                raw_state["history_unfollowed"] = sorted(hist_unf)
+                recognized = "recently_unfollowed"
+            elif "block" in fname:
+                for u, ts in entries:
+                    blocked[u] = {"ts": ts}
+                recognized = "blocked"
+            elif "recent_follow_request" in fname or "permanent_follow_request" in fname:
+                for u, ts in entries:
+                    recent_req[u] = {"ts": ts}
+                recognized = "recent_requests"
+            elif any(k in fname for k in ("hashtag", "received", "restricted", "removed_suggestion", "dismissed", "story")):
+                # Другие списки Instagram с той же структурой — это НЕ подписчики, не смешиваем
+                recognized = None
+            elif "following" in fname and "follower" not in fname:
                 for u, ts in entries:
                     prev = following.get(u, {})
                     following[u] = {**prev, "ts": ts or prev.get("ts", 0)}
@@ -348,26 +365,40 @@ def compile_dataset_from_raw(
 ) -> Dict[str, Any]:
     """Превращает сырой `raw_state` в аналитический датасет для Tinder Mini App и ИИ-ответов Кристины."""
     actions_map = actions_map or {}
-    following: Dict[str, Dict[str, Any]] = raw_state.get("following", {})
-    followers: Dict[str, Dict[str, Any]] = raw_state.get("followers", {})
-    pending: Dict[str, Dict[str, Any]] = raw_state.get("pending_requests", {})
-    close_friends = set(raw_state.get("close_friends", []))
+    raw_state = raw_state or {}
+
+    # Ники в Instagram регистронезависимы, а разные файлы (JSON / CSV / live-слепки) могут писать их
+    # по-разному — сопоставляем по lower(), но показываем и сохраняем решения под первым встреченным написанием.
+    def _lower_map(src: Any) -> Dict[str, Tuple[str, Dict[str, Any]]]:
+        out: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        for k, v in (src or {}).items():
+            if k and k.lower() not in out:
+                out[k.lower()] = (k, v if isinstance(v, dict) else {})
+        return out
+
+    following_l = _lower_map(raw_state.get("following"))
+    followers_l = _lower_map(raw_state.get("followers"))
+    pending_l = _lower_map(raw_state.get("pending_requests"))
+    close_friends = {str(c).lower() for c in raw_state.get("close_friends", [])}
     blocked = raw_state.get("blocked", {})
-    already_unfollowed = set(raw_state.get("unfollowed", []))
-    history_unfollowed = set(raw_state.get("history_unfollowed", []))
+    already_unfollowed = {str(x).lower() for x in raw_state.get("unfollowed", [])}
+    history_unfollowed = {str(x).lower() for x in raw_state.get("history_unfollowed", [])}
     interactions: Dict[str, Dict[str, int]] = raw_state.get("interactions", {})
 
     now_ts = int(time.time())
-    all_usernames = sorted(set(following.keys()) | set(followers.keys()) | set(pending.keys()))
+    all_lower = sorted(set(following_l) | set(followers_l) | set(pending_l))
 
     profiles: List[Dict[str, Any]] = []
     ghosts_count = 0
 
-    for u in all_usernames:
-        ul = u.lower()
-        is_following = (u in following) and (ul not in already_unfollowed)
-        is_follower = u in followers
-        is_pending = (u in pending) and not is_following
+    for ul in all_lower:
+        f_pair = following_l.get(ul)
+        fl_pair = followers_l.get(ul)
+        p_pair = pending_l.get(ul)
+        u = (f_pair or fl_pair or p_pair)[0]
+        is_following = bool(f_pair) and (ul not in already_unfollowed)
+        is_follower = bool(fl_pair)
+        is_pending = bool(p_pair) and not is_following
 
         if is_following and is_follower:
             tab = "mutual"
@@ -380,9 +411,9 @@ def compile_dataset_from_raw(
         else:
             continue
 
-        f_info = following.get(u, {})
-        fl_info = followers.get(u, {})
-        p_info = pending.get(u, {})
+        f_info = f_pair[1] if f_pair else {}
+        fl_info = fl_pair[1] if fl_pair else {}
+        p_info = p_pair[1] if p_pair else {}
 
         f_ts = int(f_info.get("ts") or p_info.get("ts") or 0)
         fl_ts = int(fl_info.get("ts") or 0)

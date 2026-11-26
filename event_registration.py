@@ -9,7 +9,7 @@ event_registration.py
    места и списка всех заполненных полей на проверку.
 4) Ожидание решения пользователя (кнопками или текстом/голосом: одобрить / изменить / не записываться).
 5) Отправка формы (HTTP formResponse + верификация + Playwright fallback) или отмена операции.
-6) Уведомление после завершения: «Записал вас на ___ — дата и время, место».
+6) Уведомление после завершения: «Записала вас на ___ — дата и время, место».
 """
 
 import asyncio
@@ -155,9 +155,17 @@ class CalendarDateParse(BaseModel):
 # Работа с базой данных (UserProfile & EventRegistration)
 # ─────────────────────────────────────────────────────────────────────────────
 
+_tables_ready = False
+
+
 def _ensure_tables():
+    """Создаёт таблицы один раз за процесс (раньше create_all выполнялся при каждом обращении к БД)."""
+    global _tables_ready
+    if _tables_ready:
+        return
     try:
         models.Base.metadata.create_all(bind=engine)
+        _tables_ready = True
     except Exception as ex:
         print(f"[EVREG] DB create_all warning: {ex}")
 
@@ -844,9 +852,10 @@ def parse_event_datetime_to_iso_sync(event_datetime: str, now_str: str) -> tuple
     if not _genai_client or not event_datetime:
         return "", ""
     prompt = (
-        f"Текущее время (Asia/Seoul, UTC+9): {now_str}\n"
-        f"Дата и время мероприятия: \"{event_datetime}\"\n"
-        "Преобразуй в start_iso (YYYY-MM-DDTHH:MM:SS) и end_iso (YYYY-MM-DDTHH:MM:SS, если конец не указан — +1.5 часа)."
+        f"Текущее время пользователя: {now_str}\n"
+        f"Дата и время мероприятия (проходит в DGIST, Корея): \"{event_datetime}\"\n"
+        "Преобразуй в start_iso (YYYY-MM-DDTHH:MM:SS) и end_iso (YYYY-MM-DDTHH:MM:SS, если конец не указан — +1.5 часа) "
+        "по корейскому времени (Asia/Seoul), без указания часового пояса."
     )
     try:
         cfg = types.GenerateContentConfig(
@@ -981,9 +990,24 @@ def build_review_message(job: dict) -> tuple[str, list]:
 # Основной конвейер (Шаги 1 -> 2 -> 3 -> 4 -> 5 -> 6)
 # ─────────────────────────────────────────────────────────────────────────────
 
+# job_id заявок, которые прямо сейчас отправляются (защита от двойного нажатия «Одобрить» / двойной отправки)
+_inflight_submissions: set[str] = set()
+
+
+def _clear_state_for_job(user_states: dict, uid: int, job_id: str):
+    """Сбрасывает диалоговое состояние, только если оно относится именно к этой заявке
+    (иначе нажатие кнопки на старой заявке обрывало бы другой активный диалог пользователя)."""
+    st = user_states.get(uid)
+    if isinstance(st, tuple) and len(st) >= 2 and st[1] == job_id:
+        user_states.pop(uid, None)
+
+
 async def _advance_user_queue(client, uid: int, user_states: dict):
     """Если в очереди есть ещё найденные лекции с ужином — запускает следующую."""
-    next_job = await asyncio.to_thread(get_next_queued_registration, uid)
+    # Не запускаем следующую, пока пользователь отвечает на другую заявку (иначе они затрут друг друга в user_states)
+    if await asyncio.to_thread(get_active_registration_for_user, uid):
+        return
+    next_job =await asyncio.to_thread(get_next_queued_registration, uid)
     if not next_job:
         return
     await _run_parse_and_plan_for_job(client, next_job, user_states, is_auto=True)
@@ -1008,10 +1032,13 @@ async def _run_parse_and_plan_for_job(
         schema = await asyncio.to_thread(parse_google_form, form_url)
     except Exception as ex:
         await asyncio.to_thread(update_event_registration, job_id, status="failed", error_message=str(ex))
+        err_txt = f"❌ Не удалось открыть форму регистрации: <code>{html.escape(str(ex)[:300])}</code>"
         if status_msg:
-            await status_msg.edit(f"❌ Не удалось открыть форму регистрации: {ex}")
+            await status_msg.edit(err_txt, parse_mode="html")
         elif not is_auto:
-            await client.send_message(chat_id, f"❌ Не удалось открыть форму регистрации: {ex}", reply_to=reply_to)
+            await client.send_message(chat_id, err_txt, parse_mode="html", reply_to=reply_to)
+        if is_auto:
+            await _advance_user_queue(client, uid, user_states)
         return
 
     if not schema.get("ok"):
@@ -1256,6 +1283,18 @@ async def process_free_dinner_posts_after_portal_check(
 async def execute_submission_and_notify(client, job: dict, user_states: dict, status_msg=None, fallback_event=None):
     """Шаг 5 -> Шаг 6: Отправляет Google Form и уведомляет пользователя."""
     job_id = job["job_id"]
+    if job_id in _inflight_submissions:
+        return
+    _inflight_submissions.add(job_id)
+    try:
+        await _execute_submission(client, job, user_states, status_msg, fallback_event)
+    finally:
+        _inflight_submissions.discard(job_id)
+    await _advance_user_queue(client, int(job["uid"]), user_states)
+
+
+async def _execute_submission(client, job: dict, user_states: dict, status_msg=None, fallback_event=None):
+    job_id = job["job_id"]
     uid = int(job["uid"])
     chat_id = int(job["chat_id"])
     title = job.get("event_title") or "Мероприятие DGIST"
@@ -1268,7 +1307,7 @@ async def execute_submission_and_notify(client, job: dict, user_states: dict, st
     num_pages = int(schema.get("num_pages") or 1)
     prefilled_url = job.get("prefilled_url") or build_prefilled_google_form_url(viewform_url, fields, answers)
 
-    user_states.pop(uid, None)
+    _clear_state_for_job(user_states, uid, job_id)
     wait_txt = f"⏳ Отправляю заявку на <b>{html.escape(title)}</b>..."
     if status_msg:
         try:
@@ -1280,20 +1319,23 @@ async def execute_submission_and_notify(client, job: dict, user_states: dict, st
     else:
         status_msg = await client.send_message(chat_id, wait_txt, parse_mode="html")
 
-    res = await asyncio.to_thread(
-        submit_google_form,
-        viewform_url,
-        fields,
-        answers,
-        num_pages,
-        prefilled_url,
-    )
+    try:
+        res = await asyncio.to_thread(
+            submit_google_form,
+            viewform_url,
+            fields,
+            answers,
+            num_pages,
+            prefilled_url,
+        )
+    except Exception as ex:
+        res = {"ok": False, "error": str(ex)}
 
     if res.get("ok"):
         await asyncio.to_thread(update_event_registration, job_id, status="submitted", error_message="")
         # Шаг 6: Точное уведомление в формате, который просил пользователь
         done_txt = (
-            f"✅ <b>Записал вас на {html.escape(title)}</b> — "
+            f"✅ <b>Записала вас на {html.escape(title)}</b> — "
             f"<b>{html.escape(dt)}</b>, место: <b>{html.escape(venue)}</b>"
         )
         btns = [[Button.inline("📅 Добавить в Google Календарь", data=f"evreg:cal:{job_id}".encode("utf-8"))]]
@@ -1312,15 +1354,13 @@ async def execute_submission_and_notify(client, job: dict, user_states: dict, st
             btns.append([Button.url("🔗 Открыть и отправить вручную", prefilled_url)])
         await status_msg.edit(fail_txt, parse_mode="html", buttons=btns or None, link_preview=False)
 
-    await _advance_user_queue(client, uid, user_states)
-
 
 async def execute_cancellation_and_notify(client, job: dict, user_states: dict, status_msg=None, fallback_event=None):
     """Шаг 5 (отмена): Отменяет заявку и переходит к следующей в очереди."""
     job_id = job["job_id"]
     uid = int(job["uid"])
     title = job.get("event_title") or "Мероприятие DGIST"
-    user_states.pop(uid, None)
+    _clear_state_for_job(user_states, uid, job_id)
     await asyncio.to_thread(update_event_registration, job_id, status="cancelled")
 
     cancel_txt = f"❌ Операция отменена — не записываю вас на <b>{html.escape(title)}</b>."
@@ -1679,6 +1719,9 @@ async def handle_event_reg_conversation_step(client, event, uid: int, state, use
         action = dec.get("decision")
 
         if action == "approve":
+            if job.get("status") != "awaiting_approval":
+                await event.reply("⚠️ Сначала ответь на недостающие вопросы по форме — потом смогу её отправить.")
+                return True
             await execute_submission_and_notify(client, job, user_states, fallback_event=event)
             return True
 
@@ -1695,15 +1738,23 @@ async def handle_event_reg_conversation_step(client, event, uid: int, state, use
                 fields = schema.get("fields") or []
                 merged = dict(current_answers)
                 merged.update(edits)
-                validated, _ = _normalize_and_validate_answers(fields, merged, [])
+                validated, still_missing = _normalize_and_validate_answers(fields, merged, [])
                 prefilled_url = build_prefilled_google_form_url(schema.get("viewform_url") or job["form_url"], fields, validated)
                 updated = await asyncio.to_thread(
                     update_event_registration,
                     job_id,
                     filled_answers=validated,
+                    missing_fields=still_missing,
                     prefilled_url=prefilled_url,
-                    status="awaiting_approval",
+                    status="waiting_info" if still_missing else "awaiting_approval",
                 )
+                if still_missing:
+                    # Правка сделала обязательное поле невалидным (например, вариант не из списка) — переспрашиваем,
+                    # а не отправляем заведомо отклоняемую форму
+                    user_states[uid] = ("waiting_for_event_form_info", job_id)
+                    txt, btns = build_missing_info_message(updated)
+                    await event.reply("✏️ Поля обновлены, но нужно уточнить:\n\n" + txt, parse_mode="html", buttons=btns, link_preview=False)
+                    return True
                 user_states[uid] = ("waiting_for_event_approval", job_id)
                 txt, btns = build_review_message(updated)
                 await event.reply("✏️ Поля обновлены!\n\n" + txt, parse_mode="html", buttons=btns, link_preview=False)
@@ -1829,6 +1880,12 @@ def register_event_handlers(client, user_states: dict):
                 return await event.answer("Ты уже записан на это мероприятие!", alert=True)
             if job["status"] == "cancelled":
                 return await event.answer("Эта заявка уже была отменена.", alert=True)
+            if job["status"] == "waiting_info":
+                return await event.answer("Сначала ответь на недостающие вопросы по форме.", alert=True)
+            if job["status"] == "queued" or not (job.get("form_schema") or {}).get("fields"):
+                return await event.answer("Эта заявка ещё не готова к отправке.", alert=True)
+            if job["job_id"] in _inflight_submissions:
+                return await event.answer("Заявка уже отправляется...")
             await event.answer("Отправляю форму...")
             await execute_submission_and_notify(client, job, user_states, status_msg=event)
             return
@@ -1836,6 +1893,10 @@ def register_event_handlers(client, user_states: dict):
         if action == "cancel":
             if job["status"] == "submitted":
                 return await event.answer("Заявка уже была отправлена ранее.", alert=True)
+            if job["status"] == "cancelled":
+                return await event.answer("Эта заявка уже была отменена.", alert=True)
+            if job["job_id"] in _inflight_submissions:
+                return await event.answer("Заявка уже отправляется — отменить нельзя.", alert=True)
             await event.answer("Запись отменена")
             await execute_cancellation_and_notify(client, job, user_states, status_msg=event)
             return
@@ -1856,7 +1917,7 @@ def register_event_handlers(client, user_states: dict):
             await event.answer("Добавляю в Google Календарь...")
             try:
                 from main import load_user_creds
-                from google_calendar import create_calendar_event, schedule_telegram_reminder
+                from google_calendar import create_calendar_event, schedule_telegram_reminder, _ensure_rfc3339
                 from timezone_helper import get_user_now
                 creds = await asyncio.to_thread(load_user_creds, uid)
                 if not creds:
@@ -1872,6 +1933,9 @@ def register_event_handlers(client, user_states: dict):
                 if not start_iso:
                     await event.respond("⚠️ Не удалось точно распознать дату/время для календаря — добавь вручную фразой «запиши в календарь ...».")
                     return
+                # Мероприятие проходит в Корее: фиксируем время как Asia/Seoul, даже если у пользователя другой пояс
+                start_iso = _ensure_rfc3339(start_iso, "Asia/Seoul")
+                end_iso = _ensure_rfc3339(end_iso, "Asia/Seoul") if end_iso else ""
                 desc = f"Место: {job.get('event_venue', '')}\n{job.get('event_description', '')}\nФорма: {job.get('form_url', '')}"
                 created = await asyncio.to_thread(
                     create_calendar_event,
@@ -1884,7 +1948,8 @@ def register_event_handlers(client, user_states: dict):
                     [30],
                     tz_name,
                 )
-                schedule_telegram_reminder(
+                await asyncio.to_thread(
+                    schedule_telegram_reminder,
                     telegram_user_id=uid,
                     title=f"{job.get('event_title', 'Лекция DGIST')} ({job.get('event_venue', '')})",
                     start_iso=start_iso,

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """DGIST Auto-Login с 2FA через почту (Playwright) и сохранением сессии напрямую в БД."""
-import os, sys, time, re, imaplib, email
+import os, time, re, imaplib, email
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
 from playwright.sync_api import sync_playwright
@@ -44,6 +44,7 @@ def _get_body(msg) -> str:
 def fetch_verification_code(min_timestamp: float, email_addr: str, email_pass: str, imap_host: str = "imap.gmail.com") -> str:
     deadline = time.time() + 90
     since_date = time.strftime("%d-%b-%Y", time.gmtime(min_timestamp - 86400))
+    last_err = None
 
     while time.time() < deadline:
         try:
@@ -74,9 +75,11 @@ def fetch_verification_code(min_timestamp: float, email_addr: str, email_pass: s
             finally:
                 try: M.logout()
                 except Exception: pass
-        except Exception: pass
+        except Exception as e:
+            last_err = e
         time.sleep(3)
-    raise TimeoutError("Не дождался письма с кодом подтверждения.")
+    hint = f" Последняя ошибка IMAP: {type(last_err).__name__}: {last_err}" if last_err else ""
+    raise TimeoutError(f"Не дождался письма с кодом подтверждения.{hint}")
 
 def wait_for_sso_to_finish(page, timeout_ms: int = 120000) -> bool:
     deadline = time.time() + (timeout_ms / 1000)
@@ -100,7 +103,8 @@ def open_ecm(page) -> bool:
     return False
 
 def extract_cookie_string(context, out_file: str | None = None) -> str:
-    cookies = context.cookies()
+    # Куки самого stuecm идут первыми: при совпадающих именах (JSESSIONID и т.п.) сервер берёт первое значение
+    cookies = sorted(context.cookies(), key=lambda c: 0 if "stuecm.dgist.ac.kr" in c.get("domain", "") else 1)
     seen = set()
     parts = []
     for c in cookies:

@@ -286,7 +286,6 @@ def fetch_article_detail_and_comments(
     }
     comments = []
     for c in soup.find_all("comment"):
-        cid = c.get("id")
         ctext = _clean_et_html(c.get("text") or "")
         if not ctext or ctext == "삭제된 댓글입니다.":
             continue
@@ -509,7 +508,9 @@ def run_everytime_check(
         keep_keys = list(cached_posts.keys())[-60:]
         cached_posts = {k: cached_posts[k] for k in keep_keys}
 
-    seen_data["seen_ids"] = list(seen_ids)[-300:]
+    # set не хранит порядок: сортируем по числовому ID, чтобы обрезать именно самые старые посты
+    # (иначе случайно выкинутые ID снова всплывали бы как «новые» и дублировали уведомления)
+    seen_data["seen_ids"] = sorted(seen_ids, key=lambda x: int(x) if x.isdigit() else 0, reverse=True)[:300]
     seen_data["cached_posts"] = cached_posts
     seen_data["last_magazine_posts"] = sorted_articles[:18]
     save_everytime_seen_data(uid, seen_data)
