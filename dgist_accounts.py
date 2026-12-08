@@ -13,9 +13,18 @@ import models
 import crypto_utils
 
 
+_tables_ready = False
+_UNSET = object()
+_group_target_cache = _UNSET
+
+
 def _ensure_tables():
+    global _tables_ready
+    if _tables_ready:
+        return
     try:
         models.Base.metadata.create_all(bind=engine)
+        _tables_ready = True
     except Exception:
         pass
 
@@ -214,6 +223,8 @@ def load_dgist_seen_ids(telegram_user_id: int) -> dict:
 
 def save_dgist_group_target(target: dict) -> None:
     """Сохраняет целевой топик группы для авто-уведомлений DGIST в БД."""
+    global _group_target_cache
+    _group_target_cache = dict(target) if target else None
     _ensure_tables()
     db = SessionLocal()
     try:
@@ -231,7 +242,10 @@ def save_dgist_group_target(target: dict) -> None:
 
 
 def load_dgist_group_target() -> dict | None:
-    """Загружает целевой топик группы из БД."""
+    """Загружает целевой топик группы из БД (с кэшированием в памяти)."""
+    global _group_target_cache
+    if _group_target_cache is not _UNSET:
+        return _group_target_cache
     _ensure_tables()
     db = SessionLocal()
     try:
@@ -239,9 +253,11 @@ def load_dgist_group_target() -> dict | None:
         for r in rows:
             if r.group_target_json:
                 try:
-                    return json.loads(r.group_target_json)
+                    _group_target_cache = json.loads(r.group_target_json)
+                    return _group_target_cache
                 except Exception:
                     continue
+        _group_target_cache = None
         return None
     except Exception:
         return None

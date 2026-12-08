@@ -279,6 +279,11 @@ def resolve_ig_user_id_sync(
             f"https://www.instagram.com/api/v1/fbsearch/topsearch_flat/?search_surface=top_search_page&query={urllib.parse.quote(u)}",
             timeout=14,
         )
+        low_f = (r_f.text or "").lower()
+        if "login_required" in low_f or "checkpoint_required" in low_f or "challenge_required" in low_f:
+            return None, "auth_error"
+        if r_f.status_code == 429 or "feedback_required" in low_f:
+            return None, "rate_limit"
         if r_f.status_code == 200:
             search_succeeded = True
             data_f = r_f.json()

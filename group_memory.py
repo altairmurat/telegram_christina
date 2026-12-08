@@ -1,6 +1,4 @@
 import asyncio
-import os
-import json
 import time
 from datetime import datetime
 from sqlalchemy import func
@@ -9,7 +7,6 @@ from telethon.errors import UserNotParticipantError
 from database import SessionLocal
 import models
 
-GROUP_TARGET_FILE = os.path.join("user_data", "group_target.json")
 _topic_title_cache: dict[tuple[int, int], str] = {}
 # Кэш проверки членства пользователя в группе: {(chat_id, user_id): (is_member: bool, ts: float)}
 _membership_cache: dict[tuple[int, int], tuple[bool, float]] = {}
@@ -44,6 +41,12 @@ def save_or_update_topic(chat_id: int, topic_id: int, title: str):
         db.commit()
 
 
+def _get_saved_topic_title(chat_id: int, topic_id: int) -> str | None:
+    with SessionLocal() as db:
+        top = db.query(models.GroupTopic).filter_by(chat_id=chat_id, topic_id=topic_id).first()
+        return top.topic_title if (top and top.topic_title) else None
+
+
 async def resolve_topic_title(client, chat_id: int, topic_id: int | None) -> str:
     """Определяет понятное название топика (через кэш, БД или запрос к первому сообщению)."""
     if topic_id is None:
@@ -53,11 +56,10 @@ async def resolve_topic_title(client, chat_id: int, topic_id: int | None) -> str
     if cached:
         return cached
 
-    with SessionLocal() as db:
-        top = db.query(models.GroupTopic).filter_by(chat_id=chat_id, topic_id=topic_id).first()
-        if top and top.topic_title:
-            _topic_title_cache[(chat_id, topic_id)] = top.topic_title
-            return top.topic_title
+    db_title = await asyncio.to_thread(_get_saved_topic_title, chat_id, topic_id)
+    if db_title:
+        _topic_title_cache[(chat_id, topic_id)] = db_title
+        return db_title
 
     # Пытаемся получить service message о создании топика
     try:
@@ -65,7 +67,7 @@ async def resolve_topic_title(client, chat_id: int, topic_id: int | None) -> str
         action = getattr(top_msg, "action", None) if top_msg else None
         if isinstance(action, _TOPIC_ACTIONS) and action.title:
             t = action.title.strip()
-            save_or_update_topic(chat_id, topic_id, t)
+            await asyncio.to_thread(save_or_update_topic, chat_id, topic_id, t)
             return t
     except Exception:
         pass
@@ -94,7 +96,7 @@ async def record_group_message(client, event):
     if action is not None:
         if isinstance(action, _TOPIC_ACTIONS) and action.title:
             tid = topic_id or event.message.id
-            save_or_update_topic(chat_id, tid, action.title)
+            await asyncio.to_thread(save_or_update_topic, chat_id, tid, action.title)
         return
 
     text = (event.raw_text or "").strip()
@@ -130,29 +132,50 @@ async def record_group_message(client, event):
         pass
 
     try:
-        with SessionLocal() as db:
-            existing = db.query(models.GroupMessage).filter_by(
-                chat_id=chat_id, message_id=event.message.id
-            ).first()
-            if existing:
-                existing.text = text
-                existing.topic_title = topic_title
-                existing.topic_id = topic_id
-            else:
-                msg = models.GroupMessage(
-                    message_id=event.message.id,
-                    chat_id=chat_id,
-                    topic_id=topic_id,
-                    topic_title=topic_title,
-                    sender_id=event.sender_id,
-                    sender_name=s_name,
-                    text=text,
-                    created_at=datetime.utcnow(),
-                )
-                db.add(msg)
-            db.commit()
+        await asyncio.to_thread(
+            _save_group_message_sync,
+            chat_id,
+            event.message.id,
+            topic_id,
+            topic_title,
+            event.sender_id,
+            s_name,
+            text,
+        )
     except Exception as e:
         print(f"Error recording group message: {e}")
+
+
+def _save_group_message_sync(
+    chat_id: int,
+    message_id: int,
+    topic_id: int | None,
+    topic_title: str,
+    sender_id: int | None,
+    sender_name: str,
+    text: str,
+):
+    with SessionLocal() as db:
+        existing = db.query(models.GroupMessage).filter_by(
+            chat_id=chat_id, message_id=message_id
+        ).first()
+        if existing:
+            existing.text = text
+            existing.topic_title = topic_title
+            existing.topic_id = topic_id
+        else:
+            msg = models.GroupMessage(
+                message_id=message_id,
+                chat_id=chat_id,
+                topic_id=topic_id,
+                topic_title=topic_title,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                text=text,
+                created_at=datetime.utcnow(),
+            )
+            db.add(msg)
+        db.commit()
 
 
 def get_all_known_chat_ids() -> list[int]:
@@ -227,23 +250,6 @@ async def get_accessible_chat_ids_for_event(client, event) -> list[int]:
         if await is_user_member_of_group(client, cid, uid):
             allowed.append(cid)
     return allowed
-
-
-def get_default_chat_id() -> int | None:
-    """Возвращает ID последней известной группы."""
-    if os.path.exists(GROUP_TARGET_FILE):
-        try:
-            with open(GROUP_TARGET_FILE, "r", encoding="utf-8") as f:
-                d = json.load(f)
-                if d.get("chat_id"):
-                    return d["chat_id"]
-        except Exception:
-            pass
-    with SessionLocal() as db:
-        latest = db.query(models.GroupMessage).order_by(models.GroupMessage.created_at.desc()).first()
-        if latest:
-            return latest.chat_id
-    return None
 
 
 def list_known_topics(chat_id: int | list[int] | None = None) -> list[dict]:

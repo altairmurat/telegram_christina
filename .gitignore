@@ -46,5 +46,6 @@ test-results/
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs & temp media
 *.log
+*.mp3

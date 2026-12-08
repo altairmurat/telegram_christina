@@ -117,6 +117,10 @@ class FormFillPlan(BaseModel):
 
 
 class UserReplyExtraction(BaseModel):
+    is_unrelated: bool = Field(
+        default=False,
+        description="True ONLY if the user's message is clearly an unrelated greeting/question/chat message that neither answers missing form fields nor cancels registration"
+    )
     is_cancel: bool = Field(
         default=False,
         description="True ONLY if user says they do NOT want to register / cancel / skip / not interested"
@@ -332,14 +336,16 @@ def has_existing_registration_for_post(uid: int, post_id: str) -> bool:
 
 
 def get_active_registration_for_user(uid: int) -> dict | None:
-    """Возвращает активную (waiting_info / awaiting_approval) заявку из БД (переживает рестарт Render)."""
+    """Возвращает активную (waiting_info / awaiting_approval) заявку не старше 48 часов из БД."""
     _ensure_tables()
+    cutoff = datetime.datetime.utcnow() - datetime.timedelta(hours=48)
     with SessionLocal() as db:
         row = (
             db.query(models.EventRegistration)
             .filter(
                 models.EventRegistration.telegram_user_id == int(uid),
                 models.EventRegistration.status.in_(["waiting_info", "awaiting_approval"]),
+                models.EventRegistration.updated_at >= cutoff,
             )
             .order_by(models.EventRegistration.updated_at.desc())
             .first()
@@ -691,14 +697,14 @@ def extract_user_reply_sync(
     if any(k in low for k in (
         "не нужно записываться", "не надо записываться", "не записывай", "отмена", "отмени", "пропусти", "cancel"
     )):
-        return {"is_cancel": True, "extracted_answers": {}, "profile_updates": {}}
+        return {"is_cancel": True, "is_unrelated": False, "extracted_answers": {}, "profile_updates": {}}
 
     if not _genai_client:
         out = {}
         if len(missing_fields) == 1:
             eid = str(missing_fields[0]["entry_id"])
             out[eid] = {"value": user_reply.strip(), "label_ru": missing_fields[0].get("field_title", "")}
-        return {"is_cancel": False, "extracted_answers": out, "profile_updates": {}}
+        return {"is_cancel": False, "is_unrelated": False, "extracted_answers": out, "profile_updates": {}}
 
     fields_by_id = {str(f["entry_id"]): f for f in all_fields}
     missing_enriched = []
@@ -721,6 +727,9 @@ def extract_user_reply_sync(
         f"ТЕКУЩИЙ ПРОФИЛЬ ПОЛЬЗОВАТЕЛЯ:\n{json.dumps(current_profile, ensure_ascii=False, indent=2)}\n\n"
         f"ОТВЕТ ПОЛЬЗОВАТЕЛЯ:\n\"{user_reply}\"\n\n"
         "ИНСТРУКЦИЯ:\n"
+        "0. Если сообщение пользователя вообще НЕ относится к этой форме регистрации "
+        "(обычное приветствие, вопрос про бота/погоду/почту/календарь/посты, посторонний разговор, ни одного ответа на недостающие поля и не отказ) — "
+        "поставь is_unrelated=true и оставь extracted_answers пустым.\n"
         "1. Если пользователь отказывается записываться ('не надо', 'не нужно записываться', 'отмена', 'пропусти') — поставь is_cancel=true.\n"
         "2. Сопоставь данные из ответа пользователя с нужными entry_id в extracted_answers.\n"
         "   - Для полей с options выбери ТОЧНУЮ строку из options (посимвольно!). Если пользователь указал номер варианта (например '1' или '2') — подставь соответствующий элемент options.\n"
@@ -739,7 +748,7 @@ def extract_user_reply_sync(
         res = _genai_client.models.generate_content(model=GEMINI_MODEL, contents=prompt, config=cfg)
         parsed = UserReplyExtraction.model_validate_json(res.text or "{}")
         if parsed.is_cancel:
-            return {"is_cancel": True, "extracted_answers": {}, "profile_updates": {}}
+            return {"is_cancel": True, "is_unrelated": False, "extracted_answers": {}, "profile_updates": {}}
         ans_map = {}
         for item in parsed.extracted_answers:
             ans_map[str(item.entry_id)] = {
@@ -750,10 +759,15 @@ def extract_user_reply_sync(
                 "label_ru": item.label_ru,
             }
         prof_upd = {kv.key: kv.value for kv in parsed.profile_updates if kv.key and kv.value}
-        return {"is_cancel": False, "extracted_answers": ans_map, "profile_updates": prof_upd}
+        return {
+            "is_cancel": False,
+            "is_unrelated": bool(parsed.is_unrelated),
+            "extracted_answers": ans_map,
+            "profile_updates": prof_upd,
+        }
     except Exception as ex:
         print(f"[EVREG] extract_user_reply error: {ex}")
-        return {"is_cancel": False, "extracted_answers": {}, "profile_updates": {}}
+        return {"is_cancel": False, "is_unrelated": False, "extracted_answers": {}, "profile_updates": {}}
 
 
 def classify_approval_or_edit_sync(
@@ -894,15 +908,13 @@ def build_missing_info_message(job: dict) -> tuple[str, list]:
     missing = job.get("missing_fields") or []
 
     lines = [
-        "🍽 <b>Нашла лекцию — готовлю заявку!</b>\n",
-        f"📌 <b>Мероприятие:</b> {title}",
-        f"📅 <b>Дата и время:</b> {dt}",
-        f"📍 <b>Место:</b> {venue}",
+        f"🍽 <b>Заявка:</b> {title}",
+        f"📅 {dt} · 📍 {venue}",
     ]
     if desc:
-        lines.append(f"📝 <b>О чём:</b> {desc}")
+        lines.append(f"📝 {desc}")
 
-    lines.append("\n❓ <b>Чтобы заполнить форму, мне не хватает следующих данных о тебе:</b>")
+    lines.append("\n❓ <b>Не хватает данных для формы:</b>")
     for idx, m in enumerate(missing, 1):
         q = html.escape(m.get("question_ru") or m.get("field_title") or f"Поле {idx}")
         opts = m.get("options") or []
@@ -912,10 +924,7 @@ def build_missing_info_message(job: dict) -> tuple[str, list]:
             opt_str = f"\n   <i>Варианты: {shown_opts}</i>"
         lines.append(f"{idx}. {q}{opt_str}")
 
-    lines.append(
-        "\n💬 <i>Ответь текстом или голосовым (можно всё одним сообщением) — я запомню твои личные данные, "
-        "чтобы в будущем заполнять формы автоматически!</i>"
-    )
+    lines.append("\n💬 <i>Ответь одним сообщением (текстом или голосовым) — запомню на будущее.</i>")
     buttons = [[Button.inline("❌ Не нужно записываться", data=f"evreg:cancel:{job['job_id']}".encode("utf-8"))]]
     return "\n".join(lines), buttons
 
@@ -924,26 +933,27 @@ def build_review_message(job: dict) -> tuple[str, list]:
     title = html.escape(job.get("event_title") or "Лекция DGIST")
     dt = html.escape(job.get("event_datetime") or "не указано")
     venue = html.escape(job.get("event_venue") or "не указано")
-    desc = html.escape((job.get("event_description") or "")[:500])
+    desc = html.escape((job.get("event_description") or "")[:320])
     prefilled = job.get("prefilled_url") or job.get("form_url") or ""
     post_url = job.get("post_url") or ""
     fields = (job.get("form_schema") or {}).get("fields") or []
     answers = job.get("filled_answers") or {}
 
     lines = [
-        "🍽 <b>Проверь заявку на мероприятие перед отправкой:</b>\n",
-        f"📌 <b>Мероприятие:</b> {title}",
+        f"🍽 <b>Проверь заявку перед отправкой:</b> {title}",
+        f"📅 {dt} · 📍 {venue}",
     ]
     if desc:
-        lines.append(f"📝 <b>Описание:</b> {desc}")
-    lines.append(f"📅 <b>Дата и время:</b> {dt}")
-    lines.append(f"📍 <b>Место:</b> {venue}")
+        lines.append(f"📝 {desc}")
 
+    links_row = []
     if prefilled:
         link_url = prefilled if len(prefilled) <= 1800 else (job.get("form_url") or prefilled)
-        lines.append(f"🔗 <b>Форма (с заполненными полями):</b> <a href=\"{html.escape(link_url, quote=True)}\">Открыть Google Form</a>")
+        links_row.append(f"<a href=\"{html.escape(link_url, quote=True)}\">Google Form ↗</a>")
     if post_url:
-        lines.append(f"📰 <b>Пост на портале:</b> <a href=\"{html.escape(post_url, quote=True)}\">Открыть объявление</a>")
+        links_row.append(f"<a href=\"{html.escape(post_url, quote=True)}\">Пост на портале ↗</a>")
+    if links_row:
+        lines.append("🔗 " + " · ".join(links_row))
 
     lines.append("\n📋 <b>Заполненные поля:</b>")
     filled_count = 0
@@ -961,10 +971,7 @@ def build_review_message(job: dict) -> tuple[str, list]:
     if filled_count == 0:
         lines.append("• <i>(Нет заполненных полей)</i>")
 
-    lines.append(
-        "\n✅ <i>Нажми кнопку ниже или просто напиши/скажи «одобряю» / «не нужно записываться» "
-        "(можно также написать, какое поле исправить).</i>"
-    )
+    lines.append("\n✅ <i>Кнопка ниже или ответь «одобряю» / «не нужно» / «поменяй ...».</i>")
 
     job_id = job["job_id"]
     buttons = []
@@ -1046,8 +1053,8 @@ async def _run_parse_and_plan_for_job(
         err = schema.get("error") or "Не удалось обработать форму."
         await asyncio.to_thread(update_event_registration, job_id, status="failed", error_message=err)
 
-        # Если авто-мониторинг наткнулся на уже закрытую форму — не спамим пользователя
-        if is_auto and st == "closed":
+        # Если авто-мониторинг наткнулся на уже закрытую или не-Google форму — не спамим пользователя
+        if is_auto and st in ("closed", "not_google_form"):
             await _advance_user_queue(client, uid, user_states)
             return
 
@@ -1449,12 +1456,15 @@ async def scan_and_register_dinner_events(client, event, uid: int, user_states: 
     # Запускаем первую открытую лекцию прямо сейчас, остальные кладём в очередь
     first_idx, first_p, first_info, first_url = dinner_open[0]
     for _, p_q, info_q, url_q in dinner_open[1:]:
+        pid_q = str(p_q.get("post_id") or "")
+        if pid_q and await asyncio.to_thread(has_existing_registration_for_post, uid, pid_q):
+            continue
         await asyncio.to_thread(
             create_event_registration,
             uid=uid,
             chat_id=event.chat_id,
             form_url=url_q,
-            post_id=str(p_q.get("post_id") or "") or None,
+            post_id=pid_q or None,
             post_url=p_q.get("post_url") or "",
             event_title=info_q.get("event_title") or p_q.get("title") or "",
             event_description=info_q.get("event_short_desc") or "",
@@ -1553,8 +1563,9 @@ async def register_from_post_ref_or_url(
     if not target_post:
         await event.reply(
             "🤔 Не смогла понять, на какой именно пост записаться.\n"
-            "Укажи номер поста из журнала (например: `/register #24` или *«запиши меня на пост #24»*), "
-            "скинь ссылку на Google Forms, или нажми /dinner для поиска лекций с бесплатным ужином!"
+            "Укажи номер поста из журнала (<code>/register #24</code> или <i>«запиши меня на пост #24»</i>), "
+            "скинь ссылку на Google Forms или нажми /dinner.",
+            parse_mode="html",
         )
         return
 
@@ -1659,16 +1670,19 @@ async def handle_event_reg_conversation_step(client, event, uid: int, state, use
 
     # 2. Шаг 2: Пользователь прислал недостающие данные для формы
     if mode == "waiting_for_event_form_info":
-        st = await event.reply("⏳ Заполняю поля формы твоими данными...")
         profile = await asyncio.to_thread(load_user_profile, uid)
         schema = job.get("form_schema") or {}
         fields = schema.get("fields") or []
         missing = job.get("missing_fields") or []
 
         ext = await asyncio.to_thread(extract_user_reply_sync, missing, fields, user_txt, profile)
+        if ext.get("is_unrelated") and not ext.get("extracted_answers") and not ext.get("profile_updates") and not ext.get("is_cancel"):
+            return False
         if ext.get("is_cancel"):
-            await execute_cancellation_and_notify(client, job, user_states, status_msg=st)
+            await execute_cancellation_and_notify(client, job, user_states, fallback_event=event)
             return True
+
+        st = await event.reply("⏳ Заполняю поля формы твоими данными...")
 
         # Сохраняем постоянные личные данные в профиль пользователя навсегда!
         prof_updates = ext.get("profile_updates") or {}
@@ -1916,14 +1930,13 @@ def register_event_handlers(client, user_states: dict):
         if action == "cal":
             await event.answer("Добавляю в Google Календарь...")
             try:
-                from main import load_user_creds
-                from google_calendar import create_calendar_event, schedule_telegram_reminder, _ensure_rfc3339
+                from google_calendar import create_calendar_event, schedule_telegram_reminder, _ensure_rfc3339, load_user_creds
                 from timezone_helper import get_user_now
                 creds = await asyncio.to_thread(load_user_creds, uid)
                 if not creds:
                     await event.respond("📅 Сначала подключи Google Календарь через /connectgoogle.")
                     return
-                now_dt, tz_name, tz_offset = get_user_now(uid)
+                now_dt, tz_name, tz_offset = await asyncio.to_thread(get_user_now, uid)
                 now_str = now_dt.strftime(f"%Y-%m-%dT%H:%M:%S{tz_offset} (%A)")
                 start_iso, end_iso = await asyncio.to_thread(
                     parse_event_datetime_to_iso_sync,

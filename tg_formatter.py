@@ -44,7 +44,7 @@ def _convert_markdown_to_html(text: str) -> str:
     def _save_block(m):
         idx = len(protected_blocks)
         protected_blocks.append(m.group(0))
-        return f"___PROT_BLOCK_{idx}___"
+        return f"\x00PROTBLOCK{idx}\x00"
 
     # Сначала сохраняем markdown code blocks: ```lang\ncode```
     def _replace_code_block(m):
@@ -58,16 +58,24 @@ def _convert_markdown_to_html(text: str) -> str:
             tag = f'<pre><code>{esc_code}</code></pre>'
         idx = len(protected_blocks)
         protected_blocks.append(tag)
-        return f"___PROT_BLOCK_{idx}___"
+        return f"\x00PROTBLOCK{idx}\x00"
 
     s = re.sub(r"```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```", _replace_code_block, text)
+
+    # Сохраняем уже готовые HTML блоки <pre>...</pre>, <code>...</code> и <a href="...">...</a>
+    s = re.sub(
+        r"(<pre\b[^>]*>[\s\S]*?</pre>|<code\b[^>]*>[\s\S]*?</code>|<a\s+href=[\"'][^\"']*[\"'][^>]*>[\s\S]*?</a>)",
+        _save_block,
+        s,
+        flags=re.IGNORECASE,
+    )
 
     # Сохраняем инлайн-код `code`
     def _replace_inline_code(m):
         content = m.group(1).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         idx = len(protected_blocks)
         protected_blocks.append(f"<code>{content}</code>")
-        return f"___PROT_BLOCK_{idx}___"
+        return f"\x00PROTBLOCK{idx}\x00"
 
     s = re.sub(r"`([^`\n]+)`", _replace_inline_code, s)
 
@@ -76,11 +84,11 @@ def _convert_markdown_to_html(text: str) -> str:
 
     # 3. Конвертируем жирный текст: **текст** или __текст__
     s = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", s)
-    s = re.sub(r"(?<![a-zA-Z0-9])__([^_]+)__(?![a-zA-Z0-9])", r"<b>\1</b>", s)
+    s = re.sub(r"(?<![a-zA-Z0-9_])__(?=\S)([^_\n]+?(?<=\S))__(?![a-zA-Z0-9_])", r"<b>\1</b>", s)
 
-    # 4. Конвертируем курсив: *текст* или _текст_ (не затрагивая переменные вида user_id_val)
-    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", s)
-    s = re.sub(r"(?<=\s)_([^_]+)_(?=\s|[.,!?:;)]|$)", r"<i>\1</i>", s)
+    # 4. Конвертируем курсив: *текст* или _текст_ (не трогая 2 * 3 * 4, буллиты и переносы строк)
+    s = re.sub(r"(?<!\*)\*(?=\S)([^*\n]+?(?<=\S))\*(?!\*)", r"<i>\1</i>", s)
+    s = re.sub(r"(?<=\s)_([^_\n]+)_(?=\s|[.,!?:;)]|$)", r"<i>\1</i>", s)
 
     # 5. Конвертируем зачёркнутый: ~~текст~~
     s = re.sub(r"~~([^~]+)~~", r"<s>\1</s>", s)
@@ -117,7 +125,7 @@ def _convert_markdown_to_html(text: str) -> str:
 
     # 8. Восстанавливаем защищённые блоки кода
     for i, b in enumerate(protected_blocks):
-        s = s.replace(f"___PROT_BLOCK_{i}___", b)
+        s = s.replace(f"\x00PROTBLOCK{i}\x00", b)
 
     return s
 
@@ -141,9 +149,9 @@ def format_tg_html(text: str) -> str:
     for match in _TAG_TOKEN_RE.finditer(converted):
         start, end = match.span()
         if start > last_idx:
-            # Обычный текст — безопасно экранируем сырые <, > и &
+            # Обычный текст — безопасно экранируем сырые <, > и неэкранированные &
             raw_chunk = converted[last_idx:start]
-            esc_chunk = raw_chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            esc_chunk = _AMP_ESCAPE_RE.sub("&amp;", raw_chunk).replace("<", "&lt;").replace(">", "&gt;")
             parts.append(esc_chunk)
         # Сам тег: если это <a href="...">, экранируем сырые & внутри href в &amp;,
         # чтобы парсер Telethon/HTMLParser не превращал &curren в знак валюты ¤
@@ -155,7 +163,7 @@ def format_tg_html(text: str) -> str:
 
     if last_idx < len(converted):
         raw_chunk = converted[last_idx:]
-        esc_chunk = raw_chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        esc_chunk = _AMP_ESCAPE_RE.sub("&amp;", raw_chunk).replace("<", "&lt;").replace(">", "&gt;")
         parts.append(esc_chunk)
 
     result = "".join(parts)
@@ -231,7 +239,7 @@ def split_into_human_chunks(text: str, max_chunks: int = 5) -> list[str]:
     def save_block(m):
         idx = len(protected)
         protected.append(m.group(0))
-        return f"___HTML_PROT_{idx}___"
+        return f"\x00HTMLPROT{idx}\x00"
 
     pat = re.compile(r"(<pre\b[^>]*>[\s\S]*?</pre>|<blockquote\b[^>]*>[\s\S]*?</blockquote>|```[\s\S]*?```)", re.IGNORECASE)
     masked = pat.sub(save_block, text)
@@ -243,7 +251,7 @@ def split_into_human_chunks(text: str, max_chunks: int = 5) -> list[str]:
     # 2. Если отдельный абзац слишком длинный (> 380 символов), делим его по границам предложений
     expanded_paras = []
     for p in raw_paras:
-        if len(p) > 380 and "___HTML_PROT_" not in p and not re.search(r"^\s*[-*•\d]\.?\s", p, re.M):
+        if len(p) > 380 and "\x00HTMLPROT" not in p and not re.search(r"^\s*[-*•\d]\.?\s", p, re.M):
             sentences = re.split(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])", p)
             if len(sentences) > 1:
                 cur_buf = []
@@ -300,7 +308,7 @@ def split_into_human_chunks(text: str, max_chunks: int = 5) -> list[str]:
     # 5. Восстанавливаем защищённые блоки
     def restore_block(s):
         for idx, block in enumerate(protected):
-            s = s.replace(f"___HTML_PROT_{idx}___", block)
+            s = s.replace(f"\x00HTMLPROT{idx}\x00", block)
         return s
 
     return [restore_block(c) for c in grouped]
@@ -318,15 +326,17 @@ async def simulate_typing(client, chat_id: int, duration: float):
         await asyncio.sleep(duration)
 
 
-async def safe_reply_human_streamed(event, text: str, max_chunks: int = 5, **kwargs):
+async def safe_reply_human_streamed(event, text: str, max_chunks: int = 1, **kwargs):
     """
-    Отправляет ответ пользователю несколькими естественными репликами, как реальный человек:
-    1. Первое сообщение отправляется реплаем на вопрос пользователя.
-    2. Перед отправкой каждого последующего сообщения в чате отображается статус 'печатает...' (typing).
-    3. В ЛС последующие сообщения идут без повторения цитаты, а в группах/топиках сохраняется reply_to для маршрутизации.
+    По умолчанию отправляет ответ ОДНИМ аккуратным сообщением (`max_chunks=1`) через `safe_reply`,
+    без искусственной задержки и дробления на 5 сообщений в чате.
+    Если вызывающий явно передаст `max_chunks > 1`, делит на несколько реплик со статусом 'печатает...'.
     """
     if not text or not text.strip():
         return None
+
+    if max_chunks <= 1:
+        return await safe_reply(event, text, **kwargs)
 
     chunks = split_into_human_chunks(text, max_chunks=max_chunks)
     if not chunks:

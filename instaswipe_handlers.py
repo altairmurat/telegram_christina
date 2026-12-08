@@ -43,6 +43,7 @@ MAX_IG_FILE_BYTES = 150 * 1024 * 1024  # до 150 МБ через Telethon MTPro
 # Очередь автоматических действий в Instagram (по одному таску на пользователя)
 _ig_worker_tasks: Dict[str, asyncio.Task] = {}
 _ig_last_exec_ts: Dict[str, float] = {}
+_ig_progress_state: Dict[str, dict] = {}
 EXECUTABLE_IG_ACTIONS = ("unfollow_me", "remove_follower", "mutual_break")
 ACTION_RU_LABELS = {
     "unfollow_me": "Отписаться самому",
@@ -291,15 +292,70 @@ async def _notify_user_tg(tg_user_id: int | str, html_text: str):
         pass
 
 
+def _format_ig_progress_text(st: dict, pending_left: int) -> str:
+    items = st.get("done_items") or []
+    ghosts = int(st.get("not_found_count") or 0)
+    header = (
+        "🤖 <b>Авто-обработка Instagram (в процессе)</b>"
+        if pending_left > 0
+        else "✅ <b>Авто-обработка Instagram завершена</b>"
+    )
+    lines = [header]
+    shown = items[-12:]
+    if len(items) > 12:
+        lines.append(f"<i>...предыдущих: {len(items) - 12}</i>")
+    lines.extend(shown)
+    if ghosts > 0:
+        lines.append(f"👻 Не найдено в IG (удалены/сменили ник): <b>{ghosts}</b>")
+    if pending_left > 0:
+        lines.append(f"\n⏳ Осталось в очереди: <b>{pending_left}</b>")
+    return "\n".join(lines)[:3950]
+
+
+async def _upsert_ig_progress_msg(uid_str: str, uname: str, act_now: str, res: dict, pending_left: int):
+    if not _client_ref or not str(uid_str).lstrip("-").isdigit():
+        return
+    now_ts = time.time()
+    st = _ig_progress_state.get(uid_str)
+    if not st or (now_ts - float(st.get("updated_at") or 0.0)) > 1200:
+        st = {"msg_id": None, "updated_at": now_ts, "done_items": [], "not_found_count": 0}
+        _ig_progress_state[uid_str] = st
+    st["updated_at"] = now_ts
+    if res.get("status") == "not_found":
+        st["not_found_count"] = int(st.get("not_found_count") or 0) + 1
+    else:
+        lbl = ACTION_RU_LABELS.get(act_now, act_now)
+        st["done_items"].append(f"• <code>@{html.escape(uname)}</code> — {lbl}")
+        if len(st["done_items"]) > 60:
+            st["done_items"] = st["done_items"][-60:]
+
+    text = _format_ig_progress_text(st, pending_left)
+    chat_id = int(uid_str)
+    msg_id = st.get("msg_id")
+    if msg_id:
+        try:
+            await _client_ref.edit_message(chat_id, msg_id, text, parse_mode="html", link_preview=False)
+            return
+        except Exception as ex:
+            if "not modified" in str(ex).lower():
+                return
+            st["msg_id"] = None
+
+    try:
+        sent = await _client_ref.send_message(chat_id, text, parse_mode="html", link_preview=False)
+        st["msg_id"] = getattr(sent, "id", None)
+    except Exception:
+        pass
+
+
 async def _run_ig_auto_worker(uid_str: str):
     """
     Фоновый воркер облачной авто-отписки/удаления подписчиков:
     - Первое решение (если прошло >= 20 сек с предыдущего) выполняет МГНОВЕННО (за ~1 сек).
-    - При серии решений подряд выдерживает безопасную анти-спам паузу 22–36 сек между запросами к Instagram.
+    - При серии решений подряд выдерживает безопасную анти-спам паузу 22–35 сек между запросами к Instagram.
     - Перед самым запросом перепроверяет БД: если пользователь нажал «Шаг назад» (Отмена), пропускает!
     """
     global _last_ig_error
-    executed_batch: List[str] = []
     try:
         while True:
             def _fetch_next_candidate():
@@ -390,33 +446,24 @@ async def _run_ig_auto_worker(uid_str: str):
             await asyncio.to_thread(_commit_result)
 
             if res.get("ok"):
-                lbl = ACTION_RU_LABELS.get(act_now, act_now)
-                note = f" <i>({html.escape(res.get('message', ''))})</i>" if res.get("status") == "not_found" else ""
-                executed_batch.append(f"• <code>@{html.escape(uname)}</code> — {lbl}{note}")
-                # Если в очереди больше никого нет — сразу уведомим пользователя
-                def _has_more_pending():
+                def _count_pending() -> int:
                     _, acts, _ = ensure_user_vault_loaded(uid_str)
-                    return any(
-                        isinstance(v, dict) and v.get("action") in EXECUTABLE_IG_ACTIONS and v.get("exec_status") == "pending"
+                    return sum(
+                        1
                         for v in acts.values()
+                        if isinstance(v, dict)
+                        and v.get("action") in EXECUTABLE_IG_ACTIONS
+                        and v.get("exec_status") == "pending"
                     )
-                if not await asyncio.to_thread(_has_more_pending) or len(executed_batch) >= 5:
-                    batch_txt = "\n".join(executed_batch)
-                    executed_batch.clear()
-                    await _notify_user_tg(
-                        uid_str,
-                        f"🤖 <b>Выполнено автоматически в Instagram:</b>\n{batch_txt}",
-                    )
+
+                pending_left = await asyncio.to_thread(_count_pending)
+                await _upsert_ig_progress_msg(uid_str, uname, act_now, res, pending_left)
             elif res.get("status") in ("auth_error", "rate_limit") or res.get("auth_error") or res.get("rate_limit"):
-                if executed_batch:
-                    batch_txt = "\n".join(executed_batch)
-                    executed_batch.clear()
-                    await _notify_user_tg(uid_str, f"🤖 <b>Выполнено в Instagram:</b>\n{batch_txt}")
                 await _notify_user_tg(
                     uid_str,
                     f"⚠️ <b>Авто-отписка Instagram поставлена на паузу:</b>\n"
                     f"<code>{html.escape(res.get('message', ''))}</code>\n\n"
-                    f"Обнови куку через /connectig или нажми «Продолжить» в окне <b>🤖 IG Авто</b> внутри Mini App.",
+                    f"Обнови куку через /connectig или нажми «Продолжить» в <b>🤖 IG Авто</b>.",
                 )
                 break
     except asyncio.CancelledError:
@@ -424,10 +471,6 @@ async def _run_ig_auto_worker(uid_str: str):
     except Exception as ex:
         _last_ig_error = f"IG auto worker: {ex}"
         traceback.print_exc()
-    finally:
-        if executed_batch:
-            batch_txt = "\n".join(executed_batch)
-            await _notify_user_tg(uid_str, f"🤖 <b>Выполнено автоматически в Instagram:</b>\n{batch_txt}")
 
 
 def trigger_ig_auto_worker(tg_user_id: int | str):
@@ -769,7 +812,7 @@ CONNECT_IG_GUIDE_HTML = (
 
 async def _connect_and_activate_cookie(uid: int | str, raw_cookie_text: str, user_pin: str = "") -> Dict[str, Any]:
     parsed = ig_cloud_actor.parse_ig_cookie_input(raw_cookie_text)
-    if not parsed.get("sessionid"):
+    if not parsed or not parsed.get("sessionid"):
         return {
             "ok": False,
             "message": "Не удалось распознать sessionid. Скопируй значение куки sessionid с сайта instagram.com.",
@@ -1069,7 +1112,6 @@ def _maybe_trigger_worker(uid: str, auto_ig: Dict[str, Any]):
 
 
 @instaswipe_router.get("/api/instaswipe/data")
-@instaswipe_router.get("/api/data")
 async def api_ig_get_data(
     request: Request,
     x_telegram_init_data: Optional[str] = Header(default=None),
@@ -1147,7 +1189,6 @@ def _normalize_username(raw: Any) -> str:
 
 
 @instaswipe_router.post("/api/instaswipe/action")
-@instaswipe_router.post("/api/action")
 async def api_ig_save_action(
     request: Request,
     x_telegram_init_data: Optional[str] = Header(default=None),
@@ -1188,7 +1229,6 @@ async def api_ig_save_action(
 
 
 @instaswipe_router.post("/api/instaswipe/batch_action")
-@instaswipe_router.post("/api/batch_action")
 async def api_ig_batch_action(
     request: Request,
     x_telegram_init_data: Optional[str] = Header(default=None),
@@ -1321,7 +1361,6 @@ async def api_ig_disconnect_cookie(
 
 
 @instaswipe_router.post("/api/instaswipe/upload")
-@instaswipe_router.post("/api/upload")
 async def api_ig_upload_files(
     request: Request,
     files: List[UploadFile] = File(...),
@@ -1379,7 +1418,6 @@ async def api_ig_upload_files(
 
 
 @instaswipe_router.post("/api/instaswipe/set_pin")
-@instaswipe_router.post("/api/set_pin")
 async def api_ig_set_pin(
     request: Request,
     x_telegram_init_data: Optional[str] = Header(default=None),
@@ -1410,7 +1448,6 @@ async def api_ig_set_pin(
 
 
 @instaswipe_router.post("/api/instaswipe/wipe")
-@instaswipe_router.post("/api/wipe")
 async def api_ig_wipe(
     request: Request,
     x_telegram_init_data: Optional[str] = Header(default=None),
@@ -1424,7 +1461,6 @@ async def api_ig_wipe(
 
 
 @instaswipe_router.post("/api/instaswipe/send_export_to_bot")
-@instaswipe_router.post("/api/send_export_to_bot")
 async def api_ig_send_export_to_bot(
     request: Request,
     x_telegram_init_data: Optional[str] = Header(default=None),

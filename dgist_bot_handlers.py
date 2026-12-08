@@ -1,4 +1,4 @@
-import asyncio, json, math, os, secrets, sys, subprocess, traceback
+import asyncio, html, json, math, os, secrets, sys, subprocess, traceback
 from telethon import events, Button
 import dgist_monitor
 from dgist_accounts import (
@@ -19,6 +19,7 @@ AUTO_CHECK_INTERVAL_SEC = 33 * 60 * 60
 _auto_monitor_task = None
 _client_ref = None
 _user_states_ref: dict = {}
+_on_cancel_cb = None
 GROUP_TARGET_FILE = os.path.join("user_data", "group_target.json")
 POSTS_PER_PAGE = 3
 portal_magazines: dict[str, dict] = {}
@@ -42,7 +43,7 @@ def format_portal_magazine_page(mag: dict, page: int) -> tuple[str, list | None]
     from google_forms_auto import extract_registration_urls_from_post
 
     posts = mag.get("posts") or []
-    header = mag.get("header") or "🔔 **Журнал объявлений DGIST:**"
+    header = html.escape(mag.get("header") or "🔔 Журнал объявлений DGIST:")
     mag_id = mag.get("mag_id", "default")
     if not posts:
         return "✅ Новых объявлений DGIST нет.", None
@@ -52,22 +53,24 @@ def format_portal_magazine_page(mag: dict, page: int) -> tuple[str, list | None]
     start_idx = page * POSTS_PER_PAGE
     slice_posts = posts[start_idx : start_idx + POSTS_PER_PAGE]
 
-    lines = [f"{header}\n📖 **Страница {page + 1} из {total_pages}** (всего: {len(posts)})\n"]
+    lines = [f"<b>{header}</b> · стр. {page + 1}/{total_pages} (всего {len(posts)})"]
     reg_btns = []
     for offset, p in enumerate(slice_posts):
         num = start_idx + offset + 1
         em = "🍽" if p.get("is_free_dinner_event") else ("🔴" if p.get("important") else "📢")
-        cat = p.get("category", "DGIST")
-        title = p.get("title", "Без названия")
-        dinner_badge = " `[БЕСПЛАТНЫЙ УЖИН]`" if p.get("is_free_dinner_event") else ""
-        block = f"**#{num}** {em} [{cat}]{dinner_badge}\n**{title}**"
-        if p.get("date"):
-            block += f"\n📅 {p['date']}"
+        cat = html.escape(p.get("category", "DGIST"))
+        title = html.escape(p.get("title", "Без названия"))
+        dinner_badge = " <code>[УЖИН]</code>" if p.get("is_free_dinner_event") else ""
+        date_str = f" · {html.escape(p['date'])}" if p.get("date") else ""
+        post_url = p.get("post_url") or ""
+        open_link = f' · <a href="{html.escape(post_url, quote=True)}">Открыть ↗</a>' if post_url else ""
+
+        block = f"<b>#{num}</b> {em} [{cat}]{dinner_badge} — <b>{title}</b>\n📅 {date_str.lstrip(' ·') or '—'}{open_link}"
         summary = (p.get("summary") or "").strip()
         if summary:
-            if len(summary) > 900:
-                summary = summary[:900] + "..."
-            block += f"\n{summary}"
+            if len(summary) > 320:
+                summary = summary[:320] + "…"
+            block += f"\n{html.escape(summary)}"
         lines.append(block)
 
         pid = str(p.get("post_id") or "")
@@ -75,12 +78,10 @@ def format_portal_magazine_page(mag: dict, page: int) -> tuple[str, list | None]
             btn_lbl = f"🍽 Записаться #{num}" if p.get("is_free_dinner_event") else f"📝 Записаться #{num}"
             reg_btns.append(Button.inline(btn_lbl, data=f"evreg:postreg:{pid}".encode("utf-8")))
 
-    lines.append(
-        "\n💡 _Ты можешь спросить про любую новость, нажать «Записаться» или написать «запиши меня на пост #...» / `/dinner`_"
-    )
+    lines.append("💡 <i>Спроси про пост или напиши /dinner</i>")
     text = "\n\n".join(lines)
     if len(text) > 4000:
-        text = text[:3990] + "..."
+        text = text[:3990] + "…"
 
     buttons = []
     if reg_btns:
@@ -166,10 +167,10 @@ async def run_portal_check(e):
             recent_posts = list(res.get("recent_posts") or [])
             if new_posts:
                 posts_to_show = new_posts
-                header = f"🔔 **Новые объявления DGIST ({len(new_posts)} шт.):**"
+                header = f"🔔 Новые объявления DGIST ({len(new_posts)} шт.):"
             elif recent_posts:
                 posts_to_show = recent_posts
-                header = "✅ **Новых объявлений с прошлой проверки нет.**\n📰 **Журнал последних объявлений DGIST:**"
+                header = "📰 Последние объявления DGIST (новых нет):"
             else:
                 posts_to_show = []
                 header = "✅ Новых объявлений DGIST нет."
@@ -180,7 +181,7 @@ async def run_portal_check(e):
                 store_portal_context(uid, posts_to_show)
                 mag_id = create_portal_magazine(uid, posts_to_show, header)
                 text, buttons = format_portal_magazine_page(portal_magazines[mag_id], 0)
-                await status_msg.edit(text, buttons=buttons, link_preview=False)
+                await status_msg.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
                 if new_posts and _client_ref:
                     from event_registration import process_free_dinner_posts_after_portal_check
                     asyncio.create_task(
@@ -193,10 +194,11 @@ async def run_portal_check(e):
     finally:
         _active_portal_checks.discard(uid)
 
-def register_dgist_handlers(client, user_states: dict):
-    global _auto_monitor_task, _client_ref, _user_states_ref
+def register_dgist_handlers(client, user_states: dict, on_cancel=None):
+    global _auto_monitor_task, _client_ref, _user_states_ref, _on_cancel_cb
     _client_ref = client
     _user_states_ref = user_states
+    _on_cancel_cb = on_cancel
 
     @client.on(events.NewMessage(pattern=r'^/connectmyportal(@\w+)?(\s|$)'))
     async def connect_portal(e):
@@ -216,6 +218,11 @@ def register_dgist_handlers(client, user_states: dict):
     @client.on(events.NewMessage(pattern=r'^/cancel(@\w+)?(\s|$)'))
     async def cancel_flow(e):
         user_states.pop(e.sender_id, None)
+        if _on_cancel_cb:
+            try:
+                _on_cancel_cb(e.sender_id)
+            except Exception as cb_err:
+                print(f"[cancel] callback error: {cb_err}")
         cancelled_job = None
         try:
             from event_registration import cancel_active_registration_for_user
@@ -267,14 +274,14 @@ def register_dgist_handlers(client, user_states: dict):
                 "mag_id": mag_id,
                 "uid": uid,
                 "posts": recent,
-                "header": "📰 **Журнал объявлений DGIST:**",
+                "header": "📰 Журнал объявлений DGIST:",
             }
             portal_magazines[mag_id] = mag
 
         store_portal_context(event.sender_id, mag["posts"])
         text, buttons = format_portal_magazine_page(mag, page)
         try:
-            await event.edit(text, buttons=buttons, link_preview=False)
+            await event.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
         except Exception:
             pass
         await event.answer()
@@ -340,11 +347,11 @@ async def _auto_monitor_loop(client):
                         posts = list(res.get("new_important", [])) + list(res.get("new_minor", []))
                         if posts:
                             store_portal_context(uid, posts)
-                            header = f"🔔 **Новые объявления DGIST ({len(posts)} шт.):**"
+                            header = f"🔔 Новые объявления DGIST ({len(posts)} шт.):"
                             mag_id = create_portal_magazine(uid, posts, header)
                             text, buttons = format_portal_magazine_page(portal_magazines[mag_id], 0)
                             if is_owner(uid):
-                                await client.send_message(uid, text, buttons=buttons, link_preview=False)
+                                await client.send_message(uid, text, parse_mode="html", buttons=buttons, link_preview=False)
                                 from event_registration import process_free_dinner_posts_after_portal_check
                                 asyncio.create_task(
                                     process_free_dinner_posts_after_portal_check(

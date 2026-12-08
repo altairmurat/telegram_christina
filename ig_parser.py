@@ -365,6 +365,7 @@ def compile_dataset_from_raw(
 ) -> Dict[str, Any]:
     """Превращает сырой `raw_state` в аналитический датасет для Tinder Mini App и ИИ-ответов Кристины."""
     actions_map = actions_map or {}
+    actions_lower = {k.lower(): v for k, v in actions_map.items() if isinstance(k, str)}
     raw_state = raw_state or {}
 
     # Ники в Instagram регистронезависимы, а разные файлы (JSON / CSV / live-слепки) могут писать их
@@ -441,7 +442,7 @@ def compile_dataset_from_raw(
             + inter.get("likes", 0) * 1
         )
         is_cf = ul in close_friends
-        act_obj = actions_map.get(u, {})
+        act_obj = actions_map.get(u) or actions_lower.get(ul) or {}
         act = act_obj.get("action", "") if isinstance(act_obj, dict) else ""
         tag = act_obj.get("tag", "") if isinstance(act_obj, dict) else ""
         exec_status = act_obj.get("exec_status", "") if isinstance(act_obj, dict) else ""

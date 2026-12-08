@@ -1,10 +1,57 @@
 import asyncio
+import html
+import json
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.auth.exceptions import RefreshError
 from googleapiclient.discovery import build
+from telethon.errors import UserIsBlockedError, PeerIdInvalidError, InputUserDeactivatedError
 from database import SessionLocal
 import models
 from timezone_helper import get_user_timezone, DEFAULT_TIMEZONE
+
+
+def delete_user_token(user_id: int) -> None:
+    with SessionLocal() as db:
+        acc = db.query(models.GoogleAccount).filter_by(telegram_user_id=int(user_id)).first()
+        if acc:
+            acc.token_json = None
+            db.commit()
+
+
+def save_user_token(user_id: int, creds: Credentials) -> None:
+    with SessionLocal() as db:
+        acc = db.query(models.GoogleAccount).filter_by(telegram_user_id=int(user_id)).first()
+        if not acc:
+            acc = models.GoogleAccount(telegram_user_id=int(user_id))
+            db.add(acc)
+        acc.token_json = creds.to_json()
+        db.commit()
+
+
+def load_user_creds(user_id: int) -> Credentials | None:
+    with SessionLocal() as db:
+        acc = db.query(models.GoogleAccount).filter_by(telegram_user_id=int(user_id)).first()
+        if not acc or not acc.token_json:
+            return None
+        creds = Credentials.from_authorized_user_info(json.loads(acc.token_json))
+        if creds.expired and creds.refresh_token:
+            try:
+                creds.refresh(GoogleAuthRequest())
+                acc.token_json = creds.to_json()
+                db.commit()
+            except RefreshError:
+                acc.token_json = None
+                db.commit()
+                return None
+        return creds
+
+
+def get_gmail_client_for(user_id: int):
+    creds = load_user_creds(user_id)
+    return build("gmail", "v1", credentials=creds) if creds else None
 
 
 def _get_tz(tz_name: str | None) -> ZoneInfo:
@@ -92,12 +139,15 @@ def create_calendar_event(
     }
 
     if is_important:
-        body["reminders"]["overrides"] = [
+        overrides = [
             {"method": "popup", "minutes": 10},
             {"method": "popup", "minutes": 30},
             {"method": "popup", "minutes": 60},
-            {"method": "email", "minutes": 60}
+            {"method": "email", "minutes": 60},
         ]
+        if reminder_minutes and 0 in reminder_minutes:
+            overrides.insert(0, {"method": "popup", "minutes": 0})
+        body["reminders"]["overrides"] = overrides
     else:
         mins = reminder_minutes if reminder_minutes is not None else [15]
         body["reminders"]["overrides"] = [{"method": "popup", "minutes": max(0, int(m))} for m in mins]
@@ -131,14 +181,21 @@ def list_calendar_events(
     items = res.get("items", [])
     
     events_list = []
+    local_tz = _get_tz(tz_name)
     for it in items:
         st = it.get("start", {}).get("dateTime") or it.get("start", {}).get("date") or ""
         en = it.get("end", {}).get("dateTime") or it.get("end", {}).get("date") or ""
+        if "T" in st:
+            dt_st = _to_aware(st, tz_name)
+            start_local = dt_st.astimezone(local_tz).strftime("%d.%m в %H:%M") if dt_st else st
+        else:
+            start_local = st
         color = it.get("colorId", "1")
         events_list.append({
             "id": it.get("id"),
             "summary": it.get("summary", "Без названия"),
             "start": st,
+            "start_local": start_local,
             "end": en,
             "link": it.get("htmlLink", ""),
             "is_important": (color == "11") or ("важн" in (it.get("description", "")).lower())
@@ -190,38 +247,66 @@ def schedule_telegram_reminder(
     except Exception as e:
         print(f"Error scheduling Telegram reminder: {e}")
 
+def _fetch_due_reminders_sync() -> list[dict]:
+    now_utc = datetime.utcnow()
+    with SessionLocal() as db:
+        rows = db.query(models.CalendarReminder).filter(
+            models.CalendarReminder.remind_at <= now_utc,
+            models.CalendarReminder.is_sent == False,
+        ).all()
+        return [
+            {
+                "id": r.id,
+                "uid": r.telegram_user_id,
+                "title": r.title,
+                "event_time_str": r.event_time_str,
+                "is_important": bool(r.is_important),
+                "overdue_sec": max(0.0, (now_utc - r.remind_at).total_seconds()) if r.remind_at else 0.0,
+            }
+            for r in rows
+        ]
+
+
+def _mark_reminders_sent_sync(ids: list[int]) -> None:
+    if not ids:
+        return
+    with SessionLocal() as db:
+        db.query(models.CalendarReminder).filter(
+            models.CalendarReminder.id.in_(ids)
+        ).update({"is_sent": True}, synchronize_session=False)
+        db.commit()
+
+
 async def run_reminder_worker(client):
     """
     Фоновый воркер: каждые 30 секунд проверяет базу на наступление времени напоминаний
-    и отправляет сообщения пользователям в Telegram.
+    и отправляет компактные HTML-напоминания пользователям в Telegram (без блокировки event loop).
     """
     while True:
         try:
-            now_utc = datetime.utcnow()
-            due_reminders = []
-            with SessionLocal() as db:
-                due_reminders = db.query(models.CalendarReminder).filter(
-                    models.CalendarReminder.remind_at <= now_utc,
-                    models.CalendarReminder.is_sent == False
-                ).all()
+            due = await asyncio.to_thread(_fetch_due_reminders_sync)
+            done_ids: list[int] = []
 
-                for rem in due_reminders:
-                    priority_text = "⚡ **Приоритет: Очень важно!**" if rem.is_important else "📌 **План из календаря**"
-                    msg_text = (
-                        f"⏰ **НАПОМИНАНИЕ!**\n\n"
-                        f"{priority_text}\n"
-                        f"🎯 **Задача:** {rem.title}\n"
-                        f"🕒 **Время:** {rem.event_time_str or 'Скоро'}\n\n"
-                        f"Не забудь выполнить!"
-                    )
-                    try:
-                        await client.send_message(rem.telegram_user_id, msg_text)
-                    except Exception as ex:
-                        print(f"Error sending reminder to {rem.telegram_user_id}: {ex}")
-                    rem.is_sent = True
-                
-                if due_reminders:
-                    db.commit()
+            for rem in due:
+                imp_badge = " · 🔥 Важно" if rem["is_important"] else ""
+                title_esc = html.escape(rem["title"] or "Задача")
+                time_esc = html.escape(rem["event_time_str"] or "Скоро")
+                msg_text = (
+                    f"⏰ <b>Напоминание:</b> {title_esc}\n"
+                    f"🕒 {time_esc}{imp_badge}"
+                )
+                try:
+                    await client.send_message(rem["uid"], msg_text, parse_mode="html")
+                    done_ids.append(rem["id"])
+                except (UserIsBlockedError, PeerIdInvalidError, InputUserDeactivatedError):
+                    done_ids.append(rem["id"])
+                except Exception as ex:
+                    print(f"Error sending reminder to {rem['uid']}: {ex}")
+                    if rem["overdue_sec"] > 24 * 3600:
+                        done_ids.append(rem["id"])
+
+            if done_ids:
+                await asyncio.to_thread(_mark_reminders_sent_sync, done_ids)
         except Exception as e:
             print(f"Reminder worker error: {e}")
 

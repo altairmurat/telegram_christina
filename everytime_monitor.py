@@ -5,6 +5,12 @@ import html
 import json
 import os
 import re
+
+try:
+    from zoneinfo import ZoneInfo
+    _KST = ZoneInfo("Asia/Seoul")
+except Exception:
+    _KST = datetime.timezone(datetime.timedelta(hours=9))
 import requests
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
@@ -175,6 +181,96 @@ def save_everytime_seen_data(uid: int, data: dict):
         st.seen_ids_json = json.dumps(data, ensure_ascii=False)
         st.updated_at = datetime.datetime.utcnow()
         db.commit()
+
+
+def get_everytime_auto_notify(uid: int) -> bool:
+    if not uid:
+        return True
+    data = load_everytime_seen_data(uid)
+    val = data.get("auto_notify")
+    return True if val is None else bool(val)
+
+
+def set_everytime_auto_notify(uid: int, enabled: bool) -> bool:
+    if not uid:
+        return False
+    data = load_everytime_seen_data(uid)
+    data["auto_notify"] = bool(enabled)
+    save_everytime_seen_data(uid, data)
+    return bool(enabled)
+
+
+def is_article_recent(created_at: str, max_age_hours: int = 48) -> bool:
+    """Проверяет, что пост Everytime не старше max_age_hours (по KST), чтобы старые посты из поиска не спамили."""
+    raw = (created_at or "").strip()
+    if not raw:
+        return True
+
+    if "방금" in raw:
+        return True
+    m_min = re.search(r"(\d+)\s*분\s*전", raw)
+    if m_min:
+        return True
+    m_hr = re.search(r"(\d+)\s*시간\s*전", raw)
+    if m_hr:
+        return int(m_hr.group(1)) <= max_age_hours
+    m_day = re.search(r"(\d+)\s*일\s*전", raw)
+    if m_day:
+        return int(m_day.group(1)) * 24 <= max_age_hours
+
+    now = datetime.datetime.now(_KST)
+    dt = None
+
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.datetime.strptime(raw[:19], fmt).replace(tzinfo=_KST)
+            break
+        except Exception:
+            pass
+
+    if dt is None:
+        m_md = re.match(r"^(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})$", raw)
+        if m_md:
+            try:
+                dt = datetime.datetime(
+                    now.year,
+                    int(m_md.group(1)),
+                    int(m_md.group(2)),
+                    int(m_md.group(3)),
+                    int(m_md.group(4)),
+                    tzinfo=_KST,
+                )
+                if dt - now > datetime.timedelta(days=2):
+                    dt = dt.replace(year=now.year - 1)
+            except Exception:
+                dt = None
+
+    if dt is None:
+        m_hm = re.match(r"^(\d{1,2}):(\d{2})$", raw)
+        if m_hm:
+            try:
+                dt = datetime.datetime(
+                    now.year,
+                    now.month,
+                    now.day,
+                    int(m_hm.group(1)),
+                    int(m_hm.group(2)),
+                    tzinfo=_KST,
+                )
+                if dt - now > datetime.timedelta(hours=2):
+                    dt -= datetime.timedelta(days=1)
+            except Exception:
+                dt = None
+
+    if dt is None:
+        try:
+            iso = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt = iso.astimezone(_KST) if iso.tzinfo else iso.replace(tzinfo=_KST)
+        except Exception:
+            return True
+
+    age_hours = (now - dt).total_seconds() / 3600.0
+    return age_hours <= float(max_age_hours)
 
 
 def _clean_et_html(raw_str: str) -> str:
@@ -498,7 +594,8 @@ def run_everytime_check(
     new_articles = []
     for art in sorted_articles:
         aid = str(art["id"])
-        art["is_new"] = aid not in seen_ids
+        is_unseen = aid not in seen_ids
+        art["is_new"] = is_unseen and is_article_recent(art.get("created_at", ""), max_age_hours=48)
         if art["is_new"]:
             new_articles.append(art)
         seen_ids.add(aid)

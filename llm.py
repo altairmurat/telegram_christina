@@ -1,4 +1,4 @@
-import os, re, asyncio, requests
+import os, re, time, asyncio, requests
 from collections import defaultdict, deque
 from google import genai
 from google.genai import types
@@ -11,75 +11,186 @@ if not GEMINI_API_KEY:
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-# 5 пар сообщений (5 от пользователя + 5 ответов ассистента = 10 элементов)
+# 5 пар текстовых реплик (5 от пользователя + 5 ответов ассистента = 10 элементов)
 user_contexts = defaultdict(lambda: deque(maxlen=10))
-# Хранилище последних объявлений портала DGIST (полный текст + ссылки) для каждого пользователя
+# Недавнее вложение (PDF/фото) на пользователя в RAM (макс. 15 пользователей, TTL 15 минут, ≤ 8 МБ),
+# чтобы 20 МБ PDF или 10 фото не висели в deque истории бесконечно
+_recent_attachments: dict[int, dict] = {}
+_ATTACHMENT_TTL_SEC = 15 * 60
+_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+_MAX_ATTACHED_USERS = 15
+# Хранилище последних объявлений портала DGIST (полный текст + ссылки) для владельца
 portal_context_store: dict[int, str] = {}
+_portal_posts_cache: dict[int, list[dict]] = {}
 
-def format_portal_posts_for_context(posts: list[dict]) -> str:
+
+def clear_user_context(user_id: int | None) -> None:
+    """Очищает историю диалога и кэш недавнего вложения для пользователя."""
+    if not user_id:
+        return
+    uid = int(user_id)
+    if uid in user_contexts:
+        user_contexts[uid].clear()
+    _recent_attachments.pop(uid, None)
+
+
+def _store_recent_attachment(uid: int, kind: str, parts: list, label: str) -> None:
+    total_bytes = sum(
+        len(getattr(getattr(p, "inline_data", None), "data", b"") or b"")
+        for p in parts
+    )
+    if total_bytes > _MAX_ATTACHMENT_BYTES:
+        return
+    if uid in _recent_attachments:
+        _recent_attachments.pop(uid, None)
+    while len(_recent_attachments) >= _MAX_ATTACHED_USERS:
+        oldest_uid = next(iter(_recent_attachments))
+        _recent_attachments.pop(oldest_uid, None)
+    _recent_attachments[uid] = {
+        "ts": time.time(),
+        "kind": kind,
+        "parts": list(parts),
+        "label": label,
+    }
+
+
+def _get_relevant_attachment_parts(uid: int | None, chat_text: str) -> list:
+    if not uid or int(uid) not in _recent_attachments:
+        return []
+    entry = _recent_attachments[int(uid)]
+    age = time.time() - entry.get("ts", 0)
+    if age > _ATTACHMENT_TTL_SEC:
+        _recent_attachments.pop(int(uid), None)
+        return []
+    low = (chat_text or "").lower()
+    refs = (
+        "пдф", "pdf", "файл", "документ", "фото", "картинк", "скрин", "слайд",
+        "страниц", "там", "на нём", "на нем", "в нём", "в нем", "на фото", "из него",
+        "по нему", "по фото", "ещё", "еще", "подробнее", "переведи", "реши", "задач",
+    )
+    if age <= 180 or any(r in low for r in refs):
+        return list(entry.get("parts") or [])
+    return []
+
+
+def _recent_history_text(hist, last_n: int = 4, max_chars: int = 1200) -> str:
+    """Собирает последние N текстовых реплик диалога в компактную строку для роутера и гейтинга."""
+    if not hist:
+        return ""
+    lines = []
+    for item in list(hist)[-last_n:]:
+        role = "User" if getattr(item, "role", "") == "user" else "Assistant"
+        txt_chunks = [getattr(p, "text", "") for p in (getattr(item, "parts", None) or []) if getattr(p, "text", "")]
+        joined = " ".join(txt_chunks).strip()
+        if joined:
+            lines.append(f"{role}: {joined[:350]}")
+    res = "\n".join(lines)
+    return res[-max_chars:] if len(res) > max_chars else res
+
+
+def _wants_detailed_answer(text: str) -> bool:
+    s = text or ""
+    if len(s) > 220:
+        return True
+    low = s.lower()
+    detail_triggers = (
+        "подробн", "полностью", "распиш", "конспект", "эссе", "сочинен", "вопрос",
+        "список", "таблиц", "код", "скрипт", "реши", "задач", "переведи", "анализ",
+        "разбери", "объясни", "сравни", "план", "составь", "приготовь", "прожарь",
+        "detailed", "full", "explain", "code", "questions", "essay", "translate",
+        "summarize", "list",
+    )
+    return any(t in low for t in detail_triggers)
+
+
+def _needs_portal_context(chat_text: str, recent_text: str = "") -> bool:
+    low = (chat_text or "").lower()
+    portal_kw = (
+        "портал", "dgist", "объявлен", "пост", "лекц", "ужин", "ссылк", "стипенд",
+        "дедлайн", "регистрац", "заявк", "семинар", "журнал", "notice", "portal",
+    )
+    if any(k in low for k in portal_kw):
+        return True
+    if re.search(r"#\d+\b", low):
+        return True
+    if re.search(r"\b\d{1,2}\b", low) and any(k in low for k in ("ссылк", "пост", "номер", "про ")):
+        return True
+    rec_low = (recent_text or "").lower()
+    if any(k in rec_low for k in ("dgist", "портал", "объявлен", "post #")) and any(
+        k in low for k in ("там", "него", "ней", "этот", "эта", "ссылк", "подробнее", "переведи")
+    ):
+        return True
+    return False
+
+
+def _needs_everytime_context(chat_text: str, recent_text: str = "") -> bool:
+    low = (chat_text or "").lower()
+    et_kw = (
+        "everytime", "еверитайм", "эвритайм", "에타", "에브리타임", "пост", "коммент",
+        "общаг", "201", "기숙사", "foreigner", "외국인", "форум", "перевод",
+    )
+    if any(k in low for k in et_kw):
+        return True
+    rec_low = (recent_text or "").lower()
+    if any(k in rec_low for k in ("everytime", "еверитайм", "에브리타임")) and any(
+        k in low for k in ("там", "пост", "коммент", "ссылк", "подробнее", "переведи", "о чём", "о чем")
+    ):
+        return True
+    return False
+
+
+def format_portal_posts_for_context(posts: list[dict], target_nums: set[int] | None = None) -> str:
     if not posts:
         return ""
     blocks = []
-    for idx, p in enumerate(posts[:20], 1):
+    for idx, p in enumerate(posts[:15], 1):
         links_list = p.get("links") or []
         links_str = "\n".join(
             f"   - {lk.get('label', 'Ссылка')}: {lk.get('url', '')}"
             for lk in links_list if isinstance(lk, dict) and lk.get("url")
         )
         post_url = p.get("post_url") or ""
-        full_txt = (p.get("full_text") or p.get("summary") or "")[:2500]
+        text_limit = 2500 if (target_nums and idx in target_nums) else 750
+        full_txt = (p.get("full_text") or p.get("summary") or "")[:text_limit]
         block = (
             f"Объявление #{idx}: {p.get('title', 'Без названия')}\n"
             f"Раздел: {p.get('category', 'DGIST')} | Дата: {p.get('date', '')}\n"
-            f"Краткая суть: {p.get('summary', '')}\n"
+            f"Суть: {p.get('summary', '')}\n"
         )
         if post_url:
-            block += f"Прямая ссылка на пост на портале: {post_url}\n"
+            block += f"Ссылка на пост: {post_url}\n"
         if links_str:
-            block += f"Извлечённые ссылки (регистрация / формы / сайты):\n{links_str}\n"
+            block += f"Ссылки:\n{links_str}\n"
         if full_txt:
-            block += f"Полный текст объявления:\n{full_txt}\n"
+            block += f"Текст:\n{full_txt}\n"
         blocks.append(block)
     return "\n---\n".join(blocks)
 
+
 def store_portal_context(user_id: int | None, posts: list[dict]) -> None:
-    """Сохраняет вытащенные объявления с портала (включая полный текст и ссылки на регистрацию) в контекст пользователя."""
+    """Сохраняет вытащенные объявления с портала (для контекстного доступа по запросу, без засорения истории чата)."""
     if not posts or not user_id:
         return
     from env import OWNER_ID
     if int(user_id) != int(OWNER_ID):
         return
-    ctx_text = format_portal_posts_for_context(posts)
-    if not ctx_text:
-        return
     uid = int(user_id)
-    portal_context_store[uid] = ctx_text
-    hist = user_contexts[uid]
-    summary_lines = [
-        f"#{i}. [{p.get('category', 'DGIST')}] {p.get('title', '')} — {p.get('summary', '')}"
-        for i, p in enumerate(posts[:15], 1)
-    ]
-    hist.append(
-        types.Content(
-            role="model",
-            parts=[
-                types.Part.from_text(
-                    text=(
-                        "[Выгружены объявления с портала DGIST в журнал и сохранены в память со всеми ссылками и полным текстом:]\n"
-                        + "\n".join(summary_lines)
-                    )
-                )
-            ],
-        )
-    )
+    _portal_posts_cache[uid] = list(posts)
+    ctx_text = format_portal_posts_for_context(posts)
+    if ctx_text:
+        portal_context_store[uid] = ctx_text
 
-def _get_portal_context_for_user(user_id: int | None) -> str:
+
+def _get_portal_context_for_user(user_id: int | None, target_nums: set[int] | None = None) -> str:
     if not user_id:
         return ""
     from env import OWNER_ID
     if int(user_id) != int(OWNER_ID):
         return ""
     uid = int(user_id)
+    cached_posts = _portal_posts_cache.get(uid)
+    if cached_posts:
+        return format_portal_posts_for_context(cached_posts, target_nums=target_nums)
     ctx = portal_context_store.get(uid)
     if ctx:
         return ctx
@@ -90,7 +201,8 @@ def _get_portal_context_for_user(user_id: int | None) -> str:
         seen = load_dgist_seen_ids(uid)
         recent = seen.get("__recent_posts__", []) if isinstance(seen, dict) else []
         if recent:
-            ctx = format_portal_posts_for_context(recent)
+            _portal_posts_cache[uid] = recent
+            ctx = format_portal_posts_for_context(recent, target_nums=target_nums)
             portal_context_store[uid] = ctx
             return ctx
     except Exception:
@@ -105,16 +217,18 @@ def format_everytime_posts_for_context(posts: list[dict]) -> str:
     if not posts:
         return ""
     blocks = []
-    for idx, p in enumerate(posts[:18], 1):
+    for idx, p in enumerate(posts[:12], 1):
         kws = ", ".join(p.get("matched_keywords") or [])
-        comms = "\n".join(f"   - {c}" for c in (p.get("comments_ru") or [])[:10])
+        comms = "\n".join(f"   - {c}" for c in (p.get("comments_ru") or [])[:8])
+        text_ru = (p.get("text_ru") or "")[:900]
+        text_ko = (p.get("text_ko") or "")[:500]
         block = (
             f"[Everytime Пост #{idx}] (ID: {p.get('id', '')})\n"
             f"Ссылка: {p.get('url', '')}\n"
-            f"Дата: {p.get('created_at', '')} | Лайки: {p.get('likes', 0)} | Ключевые слова: {kws}\n"
+            f"Дата: {p.get('created_at', '')} | Лайки: {p.get('likes', 0)} | Ключи: {kws}\n"
             f"Заголовок (RU): {p.get('title_ru', '')}\n"
-            f"Текст (RU дословно): {p.get('text_ru', '')}\n"
-            f"Оригинал (KO): {p.get('title_ko', '')} — {p.get('text_ko', '')}\n"
+            f"Текст (RU): {text_ru}\n"
+            f"Оригинал (KO): {p.get('title_ko', '')} — {text_ko}\n"
         )
         if comms:
             block += f"Комментарии (RU):\n{comms}\n"
@@ -151,6 +265,20 @@ def _get_everytime_context_for_user(user_id: int | None) -> str:
     except Exception:
         pass
     return ""
+
+
+def _get_user_profile_note(user_id: int | None) -> str:
+    if not user_id:
+        return ""
+    try:
+        from event_registration import load_user_profile
+        prof = load_user_profile(int(user_id))
+        if not prof:
+            return ""
+        parts = [f"{k}: {v}" for k, v in list(prof.items())[:10]]
+        return "; ".join(parts)
+    except Exception:
+        return ""
 
 
 class UserIntent(BaseModel):
@@ -207,19 +335,20 @@ class UserIntent(BaseModel):
     sender_name: str = Field(default="", description="Sender name if specified")
     pdf_filename: str = Field(default="document.pdf", description="Short English filename ending with .pdf, e.g. electrodynamics.pdf")
 
-EmailIntent = UserIntent
-
 class EmailDraft(BaseModel):
     subject: str = Field(description="Email subject line")
     body: str = Field(description="Email body text")
 
 async def parse_user_intent(text: str, user_id: int | None = None) -> UserIntent:
     """Определяет намерение пользователя (video / event_register / calendar / email / pdf / portal / group_query / обычный чат) через структурированный вывод Gemini."""
-    now_dt, tz_name, tz_offset = get_user_now(user_id)
+    now_dt, tz_name, tz_offset = await asyncio.to_thread(get_user_now, user_id)
     now_str = now_dt.strftime(f"%Y-%m-%dT%H:%M:%S{tz_offset} (%A)")
+    hist_txt = _recent_history_text(user_contexts[user_id], last_n=4, max_chars=1200) if user_id else ""
+    hist_block = f"Recent conversation context (use to resolve references like 'это', 'про 16 и 21 ноября', 'ему'):\n{hist_txt}\n\n" if hist_txt else ""
     prompt = (
         f"Current local time for this user: {now_str} (Timezone: {tz_name}, offset {tz_offset}).\n"
         f"IMPORTANT: All dates and times (calendar_start_iso, calendar_end_iso) MUST be computed in this user's local timezone ({tz_name}, offset {tz_offset}) relative to {now_str}.\n"
+        f"{hist_block}"
         f"Parse this user request:\n\"{text}\""
     )
     cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=UserIntent, temperature=0.1)
@@ -240,12 +369,13 @@ async def parse_user_intent(text: str, user_id: int | None = None) -> UserIntent
         return UserIntent(intent="chat")
 
 TG_HTML_STYLE_INSTRUCTION = (
-    "\n\nПравила стиля и вёрстки сообщений для Telegram (HTML):\n"
-    "- Общайся естественно, просто и адекватно, как нормальная, приятная и сообразительная девушка в переписке (без наигранности, кривляний и пикми-замашек; дружелюбно, уверенно, по-человечески).\n"
-    "- ГЛАВНОЕ: не пиши длинных нудных простыней! На обычные фразы и приветствия отвечай коротко (1-2 живых предложения).\n"
-    "- Если ответ состоит из 2 мыслей или предложений, разделяй их пустой строкой (\\n\\n).\n"
-    "- Оформляй важные слова валидными Telegram HTML-тегами (<b>жирный</b>, <i>курсив</i>, <code>код</code>, <blockquote>цитата</blockquote>, <a href=\"URL\">ссылка</a>).\n"
-    "- НИКОГДА не используй Markdown-звёздочки (**). Все HTML-теги должны быть закрыты."
+    "\n\nЖЁСТКИЕ ПРАВИЛА СТИЛЯ ДЛЯ TELEGRAM (ANTI-SLOP):\n"
+    "- Пиши естественно и по делу, как умная подруга в переписке (без канцелярита, подхалимства и пикми-вайба).\n"
+    "- КРАТКОСТЬ ПО УМОЛЧАНИЮ: отвечай в 1–4 коротких предложения и сразу по сути с первой строчки!\n"
+    "- ЗАПРЕЩЕНЫ AI-штампы в начале («Конечно!», «Отличный вопрос!», «С удовольствием помогу!», «Вот подробный ответ:») и в конце («Если будут вопросы — обращайся!», «Надеюсь, помогло!»).\n"
+    "- НЕ дроби ответ на длинные списки с эмодзи-буллитами и заголовками разделов, если пользователь не просил список/план/подробный разбор.\n"
+    "- Развёрнутый ответ давай ТОЛЬКО если пользователь сам попросил подробно/полностью/список/код/разбор.\n"
+    "- Используй только валидный Telegram HTML (<b>, <i>, <code>, <pre>, <a href=\"URL\">текст</a>) — НИКОГДА не пиши **звёздочки**."
 )
 
 async def answer_with_group_context(user_query: str, group_context_text: str, user_id: int | None = None) -> str:
@@ -259,26 +389,25 @@ async def answer_with_group_context(user_query: str, group_context_text: str, us
 Вопрос пользователя: {user_query}
 
 Инструкция:
-1. Ответь пользователю чётко и прямо по существу, используя факты из сообщений выше.
+1. Ответь пользователю чётко и прямо по существу (2–5 предложений максимум, если не просят подробнее), используя факты из сообщений выше.
 2. Укажи автора, дату или топик, если это полезно.
-3. Если информации недостаточно или в этих сообщениях её нет, прямо и честно скажи об этом."""
+3. Если информации недостаточно или в этих сообщениях её нет, прямо скажи об этом без воды."""
 
     user_turn = types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
     cfg = types.GenerateContentConfig(
-        system_instruction="Ты персональный ассистент Кристина. Ты помогаешь ориентироваться в сообщениях и топиках группы Telegram. Отвечай кратко, понятно и дружелюбно." + TG_HTML_STYLE_INSTRUCTION,
-        temperature=0.4
+        system_instruction="Ты персональный ассистент Кристина. Ты помогаешь ориентироваться в сообщениях и топиках группы Telegram. Отвечай кратко, точно и без воды." + TG_HTML_STYLE_INSTRUCTION,
+        temperature=0.4,
+        max_output_tokens=1000,
     )
     res = await client.aio.models.generate_content(model=MODEL, contents=[*list(hist), user_turn], config=cfg)
     reply = (res.text or "").strip() or "Не получилось сформулировать ответ, попробуй переспросить."
-    hist.append(user_turn)
+    hist.append(types.Content(role="user", parts=[types.Part.from_text(text=f"[Вопрос по группе]: {user_query}")]))
     hist.append(types.Content(role="model", parts=[types.Part.from_text(text=reply)]))
     return reply
 
-parse_email_intent = parse_user_intent
-
 async def generate_email_text(topic: str, recipient: str, sendername: str) -> tuple[str, str]:
     """Генерирует тему и текст письма через Gemini."""
-    prompt = f"Напиши email письмо. Получатель: {recipient}. Тема/суть: {topic}. Отправитель: {sendername or 'пользователь'}."
+    prompt = f"Напиши чёткое, вежливое email письмо без лишней воды. Получатель: {recipient}. Тема/суть: {topic}. Отправитель: {sendername or 'пользователь'}."
     cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=EmailDraft, temperature=0.7)
     res = await client.aio.models.generate_content(model=MODEL, contents=prompt, config=cfg)
     try:
@@ -293,26 +422,27 @@ async def process_pdf_document(
     filename: str = "document.pdf",
     user_id: int | None = None
 ) -> str:
-    """Обрабатывает PDF-документ через Gemini с сохранением документа и диалога в контекст пользователя."""
+    """Обрабатывает PDF-документ через Gemini; в истории хранит текстовую сводку, а байты держит во временном кэше."""
     if not pdf_bytes:
         return "Не удалось загрузить PDF-файл (файл пуст)."
     if len(pdf_bytes) > 20 * 1024 * 1024:
         return "Файл слишком большой (> 20 МБ). Пожалуйста, отправь файл меньшего размера."
 
     pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
-    prompt_txt = user_prompt or "Изучи этот PDF-документ и сделай краткое резюме его содержания."
+    prompt_txt = user_prompt or "Сделай короткую и чёткую выжимку ключевых пунктов этого PDF (3–6 коротких пунктов, без воды)."
     text_part = types.Part.from_text(text=f"[Прикреплённый PDF-документ: {filename}]\nЗапрос пользователя: {prompt_txt}")
 
     hist = user_contexts[user_id]
     user_turn = types.Content(role="user", parts=[pdf_part, text_part])
+    detailed = _wants_detailed_answer(user_prompt)
     cfg = types.GenerateContentConfig(
         system_instruction=(
-            "Ты персональный ассистент Кристина. Внимательно изучи прикреплённый PDF-документ и ответь на запрос пользователя "
-            "подробно, структурированно, точно и понятно на русском языке (или на языке запроса пользователя). "
-            "Ты помнишь содержание этого документа и сможешь отвечать на последующие уточняющие вопросы пользователя по нему."
+            "Ты персональный ассистент Кристина. Изучи PDF-документ и ответь чётко и по делу. "
+            "Не пиши длинное полотно, если пользователь не просил полный перевод/конспект/разбор."
             + TG_HTML_STYLE_INSTRUCTION
         ),
-        temperature=0.4
+        temperature=0.4,
+        max_output_tokens=2200 if detailed else 950,
     )
     res = await client.aio.models.generate_content(
         model=MODEL,
@@ -320,41 +450,56 @@ async def process_pdf_document(
         config=cfg
     )
     reply = (res.text or "Ответ пуст.").strip()
-    # Сохраняем сам PDF, запрос пользователя и ответ модели в контекст пользователя
-    hist.append(user_turn)
+    if user_id:
+        _store_recent_attachment(int(user_id), "pdf", [pdf_part], filename)
+    # Храним в истории только лёгкий текст (сырые байты лежат в _recent_attachments с TTL 15 мин)
+    hist.append(types.Content(role="user", parts=[types.Part.from_text(text=f"[PDF «{filename}»]: {prompt_txt}")]))
     hist.append(types.Content(role="model", parts=[types.Part.from_text(text=reply)]))
     return reply
 
 async def ask_gemini(chat_text: str, user_id: int | None = None) -> str:
-    """Асинхронный диалог с моделью с изолированной историей (5 пар сообщений), фото-памятью, контекстом PDF и портала DGIST."""
-    now_dt, tz_name, tz_offset = get_user_now(user_id)
+    """Асинхронный диалог с моделью с изолированной историей, ленивым гейтингом контекста портала/Everytime и анти-слоп бюджетом."""
+    now_dt, tz_name, tz_offset = await asyncio.to_thread(get_user_now, user_id)
     now_str = now_dt.strftime(f"%Y-%m-%d %H:%M:%S{tz_offset} (%A), {tz_name}")
     hist = user_contexts[user_id]
-    user_turn = types.Content(role="user", parts=[types.Part.from_text(text=chat_text)])
+    recent_txt = _recent_history_text(hist, last_n=4, max_chars=900)
 
-    portal_ctx = await asyncio.to_thread(_get_portal_context_for_user, user_id)
-    et_ctx = await asyncio.to_thread(_get_everytime_context_for_user, user_id)
+    attach_parts = _get_relevant_attachment_parts(user_id, chat_text)
+    user_parts = [*attach_parts, types.Part.from_text(text=chat_text)]
+    user_turn = types.Content(role="user", parts=user_parts)
+
+    nums_found = {int(m) for m in re.findall(r"(?:#|пост\s*|номер\s*|№)(\d{1,2})\b", chat_text or "", re.I)}
+    portal_ctx = ""
+    if _needs_portal_context(chat_text, recent_txt):
+        portal_ctx = await asyncio.to_thread(_get_portal_context_for_user, user_id, nums_found or None)
+
+    et_ctx = ""
+    if _needs_everytime_context(chat_text, recent_txt):
+        et_ctx = await asyncio.to_thread(_get_everytime_context_for_user, user_id)
+
+    profile_note = await asyncio.to_thread(_get_user_profile_note, user_id)
+
     sys_inst = (
-        f"Current time and date for this user: {now_str}.\n"
-        "Ты персональный ассистент Кристина — нормальная, адекватная, живая и сообразительная 20-летняя девушка. "
-        "Категорически без 'пикми'-вайба, наигранного сюсюканья, глупого кокетства и кривляний. "
-        "Твой стиль: естественный, лёгкий, простой и современный, без канцеляризмов и роботоподобности. "
-        "Общайся как приятная подруга: уверенно, доброжелательно, по делу, с уместным чувством юмора, обычными человеческими интонациями («смотри...», «без проблем», «привет»). "
-        "ГЛАВНОЕ ПРАВИЛО: не пиши длинных нудных простыней текста! На обычные вопросы и приветствия отвечай кратко и живо (1-2 предложения). "
-        "Если тебя просят что-то подробно объяснить, составить план или эссе — отвечай понятно, структурированно и интересно. "
-        "Ты помнишь текущие дату и время пользователя, все отправленные им фотографии, прикреплённые PDF-документы и контекст диалога."
+        f"Current local time: {now_str}.\n"
+        "Ты Кристина — сообразительная, адекватная 20-летняя девушка и персональный ассистент. "
+        "Общайся живо, просто, дружелюбно и уверенно, без пикми-вайба и канцелярита. "
+        "Сразу давай прямой ответ без вступлений вроде «Конечно!», «Вот ответ:» и без прощальных штампов. "
+        "На обычные вопросы и болтовню укладывайся в 1–3 коротких предложения. "
+        "Подробный ответ давай только когда пользователь сам просит объяснить детально, составить список, код или текст."
     )
+    if profile_note:
+        sys_inst += f"\n\n[Известные факты о самом пользователе из его профиля (для персонализации): {profile_note}]"
+
     if portal_ctx:
         sys_inst += (
-            "\n\nВ твоей памяти также хранятся последние объявления с портала DGIST (включая их полные тексты и ссылки на регистрацию / формы). "
-            "Если пользователь спрашивает про какую-то новость, просит скинуть ссылку на регистрацию/подачу заявки или спрашивает «а что это значит?», "
-            "используй данные ниже, дай точную ссылку и подробно объясни суть:\n---\n"
+            "\n\n[ВНЕШНИЕ ОБЪЯВЛЕНИЯ ПОРТАЛА DGIST — это объявления университета/других людей, НЕ факты о самом пользователе! "
+            "Используй их, если пользователь спрашивает про новость, пост или ссылку:]\n---\n"
             + portal_ctx
         )
     if et_ctx:
         sys_inst += (
-            "\n\nВ твоей памяти также хранятся спарсенные посты и комментарии со студенческого форума DGIST Everytime (에브리타임) с их дословным переводом и оригиналом. "
-            "Если пользователь спрашивает про какой-то пост с Everytime, просит перевести комментарии или рассказать подробности:\n---\n"
+            "\n\n[ВНЕШНИЕ ПОСТЫ СТУДЕНЧЕСКОГО ФОРУМА DGIST EVERYTIME — это посты разных анонимных студентов, НЕ факты о пользователе! "
+            "Используй их только для вопросов про Everytime:]\n---\n"
             + et_ctx
         )
 
@@ -365,26 +510,25 @@ async def ask_gemini(chat_text: str, user_id: int | None = None) -> str:
             ig_ctx = await asyncio.to_thread(get_instagram_ai_context_for_user, int(user_id), chat_text)
             if ig_ctx:
                 sys_inst += (
-                    "\n\nУ пользователя в боте подключён личный зашифрованный сейф Instagram (InstaSwipe Vault, команда /insta открывает Tinder Mini App для свайпов). "
-                    "Используй данные его сейфа ниже, чтобы точно ответить на вопрос:\n---\n"
+                    "\n\nУ пользователя подключён InstaSwipe Vault (/insta). Данные ниже для ответа:\n---\n"
                     + ig_ctx
                 )
         except Exception:
             pass
 
+    detailed = _wants_detailed_answer(chat_text)
     cfg = types.GenerateContentConfig(
         system_instruction=sys_inst + TG_HTML_STYLE_INSTRUCTION,
-        temperature=0.7
+        temperature=0.7,
+        max_output_tokens=2200 if detailed else 650,
     )
     # Ход пользователя попадает в историю только после успешного ответа, иначе при ошибке API
     # в контексте остаются «висячие» сообщения без ответа.
     res = await client.aio.models.generate_content(model=MODEL, contents=[*list(hist), user_turn], config=cfg)
     reply = (res.text or "").strip() or "Ой, у меня не получилось ответить. Попробуй переформулировать вопрос."
-    hist.append(user_turn)
+    hist.append(types.Content(role="user", parts=[types.Part.from_text(text=chat_text)]))
     hist.append(types.Content(role="model", parts=[types.Part.from_text(text=reply)]))
     return reply
-
-ask_gpt = ask_gemini
 
 async def transcribe_voice(voice_bytes: bytes) -> str:
     """Транскрибирует голосовое сообщение через Gemini аудио-модель."""
@@ -396,20 +540,22 @@ async def transcribe_voice(voice_bytes: bytes) -> str:
     return (res.text or "").strip()
 
 async def process_telegram_images(messages, user_prompt: str, user_id: int | None = None) -> str:
-    """Обработка от 1 до 10 изображений одновременно через мультимодальный Gemini с полным сохранением самих фото и текста в контекст."""
+    """Обработка от 1 до 10 изображений одновременно через мультимодальный Gemini с кэшем недавних фото в RAM."""
     msg_list = messages if isinstance(messages, list) else [messages]
     raw_images = await asyncio.gather(*(m.download_media(file=bytes) for m in msg_list[:10]))
-    parts = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in raw_images if b]
-    if not parts:
+    img_parts = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in raw_images if b]
+    if not img_parts:
         return "Не удалось загрузить изображения."
-    prompt_txt = user_prompt or "Опиши и проанализируй эти изображения"
-    parts.append(types.Part.from_text(text=prompt_txt))
+    prompt_txt = user_prompt or "Кратко и по делу опиши, что на изображении (2–4 предложения)."
+    parts = [*img_parts, types.Part.from_text(text=prompt_txt)]
 
     hist = user_contexts[user_id]
     user_turn = types.Content(role="user", parts=parts)
+    detailed = _wants_detailed_answer(user_prompt)
     cfg = types.GenerateContentConfig(
-        system_instruction="Ты персональный ассистент Кристина. Проанализируй все переданные изображения и ответь на запрос пользователя." + TG_HTML_STYLE_INSTRUCTION,
-        temperature=0.7
+        system_instruction="Ты персональный ассистент Кристина. Проанализируй изображения и ответь на запрос кратко и точно (подробно — только если просят)." + TG_HTML_STYLE_INSTRUCTION,
+        temperature=0.7,
+        max_output_tokens=2000 if detailed else 800,
     )
     res = await client.aio.models.generate_content(
         model=MODEL,
@@ -417,12 +563,12 @@ async def process_telegram_images(messages, user_prompt: str, user_id: int | Non
         config=cfg
     )
     reply = (res.text or "Ответ пуст.").strip()
-    # Сохраняем сами изображения + вопрос пользователя + ответ модели в контекст, чтобы помнить фото в следующих сообщениях!
-    hist.append(user_turn)
+    if user_id:
+        _store_recent_attachment(int(user_id), "images", img_parts, f"{len(img_parts)} фото")
+    # Храним в истории текстовое резюме, а сами изображения — в _recent_attachments с TTL 15 мин
+    hist.append(types.Content(role="user", parts=[types.Part.from_text(text=f"[Отправлено {len(img_parts)} фото]: {prompt_txt}")]))
     hist.append(types.Content(role="model", parts=[types.Part.from_text(text=reply)]))
     return reply
-
-process_telegram_image = process_telegram_images
 
 LATEX_SYSTEM_PROMPT = r"""You are an expert LaTeX typesetter. Generate a complete, well-structured, valid LaTeX document for xelatex based on the user request.
 STRICT RULES:
@@ -545,13 +691,6 @@ async def moderate_and_prepare_video_prompt(
             "",
             "🛡️ **Запрос отклонён фильтром безопасности:** генерация подобного контента запрещена.",
         )
-
-async def prepare_video_prompt_en(user_text: str, existing_en: str = "") -> str:
-    """Переводит и адаптирует запрос пользователя в короткий англоязычный визуальный промпт для генерации видео."""
-    is_safe, prompt_en, reason = await moderate_and_prepare_video_prompt(user_text, existing_en)
-    if not is_safe:
-        raise ValueError(reason)
-    return prompt_en
 
 async def detect_photo_video_intent(prompt_text: str) -> tuple[bool, str]:
     """Проверяет, просит ли пользователь сгенерировать видео по присланному фото."""

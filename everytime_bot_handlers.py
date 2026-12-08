@@ -1,4 +1,5 @@
 import asyncio
+import html as _html
 import math
 import re
 import secrets
@@ -8,7 +9,7 @@ from telethon import events, Button
 import everytime_monitor as etm
 from llm import store_everytime_context
 
-ET_POSTS_PER_PAGE = 2
+ET_POSTS_PER_PAGE = 3
 everytime_magazines: dict[str, dict] = {}
 _active_et_checks = set()
 _et_auto_task = None
@@ -30,27 +31,31 @@ def create_et_magazine(uid: int, posts: list[dict], header: str, mode: str = "ke
     return mag_id
 
 
-def format_et_magazine_page(mag: dict, page: int) -> tuple[str, list]:
+def format_et_magazine_page(mag: dict, page: int, auto_notify: bool = True) -> tuple[str, list]:
     posts = mag.get("posts") or []
-    header = mag.get("header") or "🇰🇷 **Журнал DGIST Everytime (에브리타임):**"
+    header = mag.get("header") or "🇰🇷 <b>Журнал DGIST Everytime (에브리타임)</b>"
     mag_id = mag.get("mag_id", "default")
     mode = mag.get("mode", "keywords")
 
     mode_row = [
         Button.inline(
-            f"{'✅ ' if mode == 'keywords' else ''}🎯 По ключевым словам",
+            f"{'✅ ' if mode == 'keywords' else ''}🎯 По ключам",
             data=f"etmag:mode:{mag_id}:keywords".encode("utf-8"),
         ),
         Button.inline(
-            f"{'✅ ' if mode == 'all' else ''}🔥 Вся свежая лента",
+            f"{'✅ ' if mode == 'all' else ''}🔥 Вся лента",
             data=f"etmag:mode:{mag_id}:all".encode("utf-8"),
+        ),
+        Button.inline(
+            "🔔 Пуш: ВКЛ" if auto_notify else "🔕 Пуш: ВЫКЛ",
+            data=f"etmag:notify:{mag_id}:toggle".encode("utf-8"),
         ),
     ]
 
     if not posts:
         return (
             f"{header}\n\n📭 Постов по заданным фильтрам пока не найдено.\n"
-            "Нажми **«🔥 Вся свежая лента»** ниже, чтобы посмотреть и перевести последние посты подряд!",
+            "Нажми <b>«🔥 Вся лента»</b> ниже, чтобы посмотреть последние посты подряд.",
             [mode_row],
         )
 
@@ -59,49 +64,43 @@ def format_et_magazine_page(mag: dict, page: int) -> tuple[str, list]:
     start_idx = page * ET_POSTS_PER_PAGE
     slice_posts = posts[start_idx : start_idx + ET_POSTS_PER_PAGE]
 
-    lines = [f"{header}\n📖 **Страница {page + 1} из {total_pages}** (найдено постов: {len(posts)})\n"]
+    lines = [f"{header}\n📖 Страница <b>{page + 1}/{total_pages}</b> (всего: {len(posts)})\n"]
 
     for offset, p in enumerate(slice_posts):
         num = start_idx + offset + 1
         new_badge = "🆕 " if p.get("is_new") else ""
         kws = p.get("matched_keywords") or []
-        kw_str = f" 🏷 `[{', '.join(kws)}]`" if kws else ""
+        kw_str = f" 🏷 <code>[{_html.escape(', '.join(str(k) for k in kws[:5]))}]</code>" if kws else ""
 
-        title_ru = (p.get("title_ru") or p.get("title_ko") or "Без заголовка").strip()
-        text_ru = (p.get("text_ru") or p.get("text_ko") or "").strip()
-        title_ko = (p.get("title_ko") or "").strip()
-        text_ko = (p.get("text_ko") or "").strip()
+        title_ru = _html.escape((p.get("title_ru") or p.get("title_ko") or "Без заголовка").strip())
+        text_ru_raw = (p.get("text_ru") or p.get("text_ko") or "").strip()
+        if len(text_ru_raw) > 480:
+            text_ru_raw = text_ru_raw[:477].rstrip() + "..."
+        text_ru = _html.escape(text_ru_raw)
 
-        if len(text_ru) > 850:
-            text_ru = text_ru[:850] + "..."
-        if len(text_ko) > 300:
-            text_ko = text_ko[:300] + "..."
-
-        block = f"━━━━━━━━━━━━━━━━━━\n**#{num}** {new_badge}**{title_ru}**{kw_str}\n"
+        url_safe = _html.escape(str(p.get("url") or "https://everytime.kr/393752"), quote=True)
+        meta_parts = []
         if p.get("created_at"):
-            block += f"🕒 {p['created_at']}  |  👍 {p.get('likes', 0)}  |  💬 {p.get('comments_count', 0)}\n"
-        block += f"🔗 [Открыть пост на Everytime]({p.get('url', 'https://everytime.kr/393752')})\n\n"
-        block += f"🇷🇺 **Перевод слово в слово:**\n{text_ru}\n"
+            meta_parts.append(f"🕒 {_html.escape(str(p['created_at']))}")
+        meta_parts.append(f"👍 {int(p.get('likes') or 0)}")
+        meta_parts.append(f"💬 {int(p.get('comments_count') or 0)}")
+        meta_parts.append(f"<a href=\"{url_safe}\">Открыть ↗</a>")
 
-        if title_ko or text_ko:
-            orig_preview = f"{title_ko}: {text_ko}" if title_ko and title_ko != text_ko else (title_ko or text_ko)
-            block += f"\n🇰🇷 _Оригинал:_ `{orig_preview[:240]}`\n"
+        block = f"<b>#{num}</b> {new_badge}<b>{title_ru}</b>{kw_str}\n{' | '.join(meta_parts)}\n{text_ru}\n"
 
         comments_ru = p.get("comments_ru") or []
         if comments_ru:
-            c_preview = "\n".join(f"  • {c}" for c in comments_ru[:4])
-            if len(comments_ru) > 4:
-                c_preview += f"\n  _...и ещё {len(comments_ru) - 4} комм. (спроси меня про пост #{num}, чтобы прочитать все)_"
-            block += f"\n💬 **Комментарии (перевод):**\n{c_preview}\n"
+            c_preview = "\n".join(f"  • {_html.escape(str(c)[:160])}" for c in comments_ru[:2])
+            if len(comments_ru) > 2:
+                c_preview += f"\n  <i>...ещё {len(comments_ru) - 2} комм.</i>"
+            block += f"💬 <b>Комментарии:</b>\n{c_preview}\n"
 
         lines.append(block)
 
-    lines.append(
-        "💡 _Можешь спросить меня про любой пост (например: «о чём подробнее пост #1 в Everytime?» или скинуть прямую ссылку на пост)_"
-    )
+    lines.append("💡 Спроси про <code>пост #N в Everytime</code> или отправь ссылку <code>everytime.kr/.../v/...</code>.")
     text = "\n".join(lines)
-    if len(text) > 4000:
-        text = text[:3990] + "..."
+    if len(text) > 3950:
+        text = text[:3940] + "..."
 
     buttons = []
     if total_pages > 1:
@@ -119,26 +118,26 @@ def format_et_magazine_page(mag: dict, page: int) -> tuple[str, list]:
 
 
 def format_single_et_post(art: dict) -> str:
-    title_ru = (art.get("title_ru") or art.get("title_ko") or "Без заголовка").strip()
-    text_ru = (art.get("text_ru") or art.get("text_ko") or "").strip()
-    title_ko = (art.get("title_ko") or "").strip()
-    text_ko = (art.get("text_ko") or "").strip()
+    title_ru = _html.escape((art.get("title_ru") or art.get("title_ko") or "Без заголовка").strip())
+    text_ru = _html.escape((art.get("text_ru") or art.get("text_ko") or "").strip())
+    title_ko = _html.escape((art.get("title_ko") or "").strip())
+    text_ko = _html.escape((art.get("text_ko") or "").strip()[:600])
     comments_ru = art.get("comments_ru") or []
+    url_safe = _html.escape(str(art.get("url") or ""), quote=True)
 
     lines = [
-        "🇰🇷 **Пост с DGIST Everytime**",
-        f"🔗 {art.get('url', '')}",
-        f"🕒 {art.get('created_at', '')}  |  👍 {art.get('likes', 0)}  |  💬 {art.get('comments_count', 0)}\n",
-        f"🇷🇺 **Заголовок (перевод):** **{title_ru}**",
-        f"🇷🇺 **Текст (перевод слово в слово):**\n{text_ru}\n",
-        f"🇰🇷 **Оригинал:**\n`{title_ko}`\n{text_ko[:700]}",
+        f"🇰🇷 <b>Пост с DGIST Everytime</b> · <a href=\"{url_safe}\">Открыть ↗</a>",
+        f"🕒 {_html.escape(str(art.get('created_at', '')))} | 👍 {int(art.get('likes') or 0)} | 💬 {int(art.get('comments_count') or 0)}\n",
+        f"<b>{title_ru}</b>",
+        f"{text_ru}\n",
+        f"<b>Оригинал:</b>\n<code>{title_ko}</code>\n{text_ko}",
     ]
     if comments_ru:
-        lines.append("\n💬 **Комментарии (дословный перевод):**")
-        for c in comments_ru[:15]:
-            lines.append(f"• {c}")
+        lines.append("\n💬 <b>Комментарии:</b>")
+        for c in comments_ru[:12]:
+            lines.append(f"• {_html.escape(str(c))}")
     out = "\n".join(lines)
-    return out[:4000]
+    return out[:3950]
 
 
 async def run_everytime_command(event, mode: str = "keywords", custom_query: str = ""):
@@ -176,18 +175,17 @@ async def run_everytime_command(event, mode: str = "keywords", custom_query: str
         store_everytime_context(uid, posts)
 
         if mode == "custom" and custom_query:
-            header = f"🔎 **DGIST Everytime — поиск «{custom_query}»:**"
+            header = f"🔎 <b>DGIST Everytime — поиск «{_html.escape(custom_query)}»</b>"
         elif mode == "all":
-            header = "🔥 **DGIST Everytime — вся свежая лента (перевод слово в слово):**"
+            header = "🔥 <b>DGIST Everytime — вся свежая лента</b>"
         else:
-            header = (
-                f"🎯 **DGIST Everytime — фильтр по ключевым словам:**\n"
-                f"_Ключи: {', '.join(kws[:8])}{'...' if len(kws) > 8 else ''}_"
-            )
+            kw_line = ", ".join(_html.escape(str(k)) for k in kws[:8]) + ("..." if len(kws) > 8 else "")
+            header = f"🎯 <b>DGIST Everytime — по ключевым словам</b>\n<i>Ключи: {kw_line}</i>"
 
+        auto_notify = await asyncio.to_thread(etm.get_everytime_auto_notify, uid)
         mag_id = create_et_magazine(uid, posts, header, mode=mode)
-        text, buttons = format_et_magazine_page(everytime_magazines[mag_id], 0)
-        await status_msg.edit(text, buttons=buttons, link_preview=False)
+        text, buttons = format_et_magazine_page(everytime_magazines[mag_id], 0, auto_notify=auto_notify)
+        await status_msg.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
     except etm.EverytimeAuthError as auth_err:
         await status_msg.edit(f"🔑 {auth_err}")
     except Exception as ex:
@@ -213,7 +211,7 @@ async def handle_everytime_url_in_message(event, text: str) -> bool:
     try:
         art = await asyncio.to_thread(etm.fetch_and_translate_single_post, uid, article_id, board_id)
         store_everytime_context(uid, [art])
-        await st.edit(format_single_et_post(art), link_preview=False)
+        await st.edit(format_single_et_post(art), parse_mode="html", link_preview=False)
     except Exception as ex:
         await st.edit(f"❌ Не удалось загрузить пост Everytime: {ex}")
     return True
@@ -276,6 +274,20 @@ def register_everytime_handlers(client, user_states: dict):
             await run_everytime_command(e, mode="custom", custom_query=arg)
         else:
             await run_everytime_command(e, mode="keywords")
+
+    @client.on(events.NewMessage(pattern=r"(?i)^/etmute(@\w+)?$"))
+    async def et_mute_cmd(e):
+        uid = e.sender_id
+        cookie = await asyncio.to_thread(etm.load_everytime_cookie, uid)
+        if not cookie:
+            await e.reply("⛔ Сначала подключи личный аккаунт Everytime через /connecteverytime")
+            return
+        cur = await asyncio.to_thread(etm.get_everytime_auto_notify, uid)
+        new_val = await asyncio.to_thread(etm.set_everytime_auto_notify, uid, not cur)
+        if new_val:
+            await e.reply("🔔 **Авто-уведомления Everytime включены.** Буду присылать новые посты по ключам.")
+        else:
+            await e.reply("🔕 **Авто-уведомления Everytime выключены.** Лента по-прежнему доступна по /everytime.")
 
     @client.on(events.NewMessage(pattern=r"(?i)^/etkeywords(@\w+)?(?:\s+([\s\S]*))?$"))
     async def et_keywords_cmd(e):
@@ -362,7 +374,7 @@ def register_everytime_handlers(client, user_states: dict):
                 "mag_id": mag_id,
                 "uid": uid,
                 "posts": last_posts,
-                "header": "🇰🇷 **Журнал DGIST Everytime:**",
+                "header": "🇰🇷 <b>Журнал DGIST Everytime</b>",
                 "mode": "keywords",
             }
             everytime_magazines[mag_id] = mag
@@ -373,12 +385,24 @@ def register_everytime_handlers(client, user_states: dict):
             except ValueError:
                 return
             store_everytime_context(uid, mag["posts"])
-            text, buttons = format_et_magazine_page(mag, page)
+            auto_notify = await asyncio.to_thread(etm.get_everytime_auto_notify, uid)
+            text, buttons = format_et_magazine_page(mag, page, auto_notify=auto_notify)
             try:
-                await event.edit(text, buttons=buttons, link_preview=False)
+                await event.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
             except Exception:
                 pass
             await event.answer()
+            return
+
+        if subaction == "notify":
+            cur = await asyncio.to_thread(etm.get_everytime_auto_notify, uid)
+            new_val = await asyncio.to_thread(etm.set_everytime_auto_notify, uid, not cur)
+            text, buttons = format_et_magazine_page(mag, 0, auto_notify=new_val)
+            try:
+                await event.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
+            except Exception:
+                pass
+            await event.answer("🔔 Авто-пуш включён" if new_val else "🔕 Авто-пуш выключен")
             return
 
         if subaction == "mode":
@@ -395,17 +419,16 @@ def register_everytime_handlers(client, user_states: dict):
                 kws = res.get("keywords") or []
                 store_everytime_context(uid, posts)
                 if target_mode == "all":
-                    header = "🔥 **DGIST Everytime — вся свежая лента (перевод слово в слово):**"
+                    header = "🔥 <b>DGIST Everytime — вся свежая лента</b>"
                 else:
-                    header = (
-                        f"🎯 **DGIST Everytime — фильтр по ключевым словам:**\n"
-                        f"_Ключи: {', '.join(kws[:8])}{'...' if len(kws) > 8 else ''}_"
-                    )
+                    kw_line = ", ".join(_html.escape(str(k)) for k in kws[:8]) + ("..." if len(kws) > 8 else "")
+                    header = f"🎯 <b>DGIST Everytime — по ключевым словам</b>\n<i>Ключи: {kw_line}</i>"
                 mag["posts"] = posts
                 mag["header"] = header
                 mag["mode"] = target_mode
-                text, buttons = format_et_magazine_page(mag, 0)
-                await event.edit(text, buttons=buttons, link_preview=False)
+                auto_notify = await asyncio.to_thread(etm.get_everytime_auto_notify, uid)
+                text, buttons = format_et_magazine_page(mag, 0, auto_notify=auto_notify)
+                await event.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
             except Exception as ex:
                 await event.edit(f"❌ Ошибка при загрузке Everytime: {ex}")
             finally:
@@ -426,6 +449,8 @@ async def _auto_everytime_loop(client):
             for uid in uids:
                 if uid in _active_et_checks:
                     continue
+                if not await asyncio.to_thread(etm.get_everytime_auto_notify, uid):
+                    continue
                 _active_et_checks.add(uid)
                 try:
                     seen_before = await asyncio.to_thread(etm.load_everytime_seen_data, uid)
@@ -434,10 +459,10 @@ async def _auto_everytime_loop(client):
                     new_posts = res.get("new_posts") or []
                     if not is_first and new_posts:
                         store_everytime_context(uid, new_posts)
-                        header = f"🔔 **Новые посты на DGIST Everytime по твоим ключам ({len(new_posts)} шт.):**"
+                        header = f"🔔 <b>Новые посты DGIST Everytime ({len(new_posts)} шт.)</b>"
                         mag_id = create_et_magazine(uid, new_posts, header, mode="keywords")
-                        text, buttons = format_et_magazine_page(everytime_magazines[mag_id], 0)
-                        await client.send_message(uid, text, buttons=buttons, link_preview=False)
+                        text, buttons = format_et_magazine_page(everytime_magazines[mag_id], 0, auto_notify=True)
+                        await client.send_message(uid, text, parse_mode="html", buttons=buttons, link_preview=False)
                 except Exception as ex:
                     print(f"[EVERYTIME AUTO] user={uid}: {ex}")
                 finally:
