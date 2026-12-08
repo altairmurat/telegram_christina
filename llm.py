@@ -289,12 +289,19 @@ class UserIntent(BaseModel):
             "'instagram' if user asks to open InstaSwipe / Instagram followers checker Mini App, check Instagram stats/radar, or manage Instagram unfollowers (e.g. 'открой инстасвайп', 'проверь инсту', 'чекер подписчиков инсты', 'покажи инста-радар'); if user asks a specific question about a username or list of unfollowers (e.g. 'взаимна ли @user в инсте?', 'назови топ невзаимных в инсте'), set intent='instagram' and instagram_action='query'; "
             "'event_register' if user asks to register/apply for a lecture/seminar/event, fill a Google Form, or find/check lectures with free dinner (e.g. 'запиши меня на пост #24', 'подай заявку на лекцию', 'найди лекции с бесплатным ужином', 'заполни эту гугл форму https://...'); "
             "'calendar' if user asks to add/create/schedule a plan, event, or reminder in Google Calendar OR asks to view/check upcoming plans/calendar; "
+            "'expense' ONLY if user logs a personal expense they actually spent/paid (e.g. 'покушал 5500вон', 'кофе 4500', 'такси 12к', 'потратил 20 долларов на книги', 'spent 8000 won on dinner') OR asks for their spending stats/history ('сколько я потратил за неделю/месяц?', 'покажи расходы'). NEVER use 'expense' for pure currency conversion questions ('сколько 5500 вон в тенге?') or product price questions; "
+            "'campus' if user asks about DGIST cafeteria menu ('что сегодня в столовой?', 'меню в столовой на завтра', 'еда в кампусе') OR DGIST shuttle/commuter bus ('когда ближайший шаттл?', 'автобус в технополис/тэгу'); "
+            "'deadlines' if user asks to extract/find academic deadlines from Gmail or pasted syllabus/email text ('найди дедлайны в почте', 'вытащи дедлайны из письма'); "
+            "'paper' if user asks to view their saved research paper library ('мои статьи', 'список сохранённых статей') or fetch arXiv digest ('свежие статьи на arxiv'); "
+            "'docs_guard' if user asks about their tracked Korean visa/ARC/dorm/passport deadlines or wants to add one ('когда истекает мой ARC?', 'добавь ARC до 2027-03-31', 'мои документы в корее'); "
+            "'briefing' if user asks for their morning/daily briefing ('дай утренний брифинг', 'сводка на сегодня', 'планы и почта на сегодня'); "
+            "'group_digest' if user explicitly asks for a summary/digest of recent group messages ('дайджест группы за 24 часа', 'кратко что обсуждали вчера в топике General'); "
             "'email' ONLY if user explicitly asks to write/send/compose an email to someone; "
             "'pdf' ONLY if user explicitly asks to generate/create/make a PDF file or document; "
             "'portal' ONLY if user explicitly asks to run a check/scan of the official DGIST portal right now (e.g. 'чекни портал', 'проверь портал'); "
             "'everytime' ONLY if user explicitly asks to check/parse/scan Everytime / 에브리타임 / еверитайм (e.g. 'чекни еверитайм', 'что пишут на everytime', 'парсни еверитайм'); "
             "do NOT use 'portal' or 'everytime' if user asks follow-up questions about an already shown post, asks for a link, or asks 'what does this mean' (use 'chat' for those!); "
-            "'group_query' if user asks to check, find, summarize, or search messages, topics, announcements, or discussions in the Telegram group/topics/chat; "
+            "'group_query' if user asks to check, find, or search specific messages/facts in the Telegram group/topics/chat; "
             "'chat' for everything else (including questions about previously shown photos, DGIST notices, or Everytime posts)"
         )
     )
@@ -306,6 +313,30 @@ class UserIntent(BaseModel):
     event_scan_dinner: bool = Field(default=False, description="True if user asks to find/scan for lectures/events with free dinner on the portal")
     event_post_ref: str = Field(default="", description="Post number (e.g. '#24') or event title keyword if user asks to register for a specific post/lecture")
     event_form_url: str = Field(default="", description="Exact Google Forms or registration URL if user pasted one in the message")
+    is_expense: bool = Field(default=False, description="True if intent == 'expense'")
+    expense_action: str = Field(default="log", description="'log' to record a new expense, 'summary' to view spending stats")
+    expense_amount: float = Field(default=0.0, description="Numeric expense amount (expand '12к'/'12k' to 12000), 0.0 if summary")
+    expense_currency: str = Field(default="", description="'KRW', 'KZT', 'USD', 'RUB', 'EUR', or '' if omitted by user")
+    expense_category: str = Field(default="other", description="One of: food, cafe, groceries, transport, dorm, shopping, health, study, entertainment, other")
+    expense_description: str = Field(default="", description="Short item/meal description in Russian (e.g. 'обед', 'кофе', 'такси')")
+    expense_period: str = Field(default="month", description="'today', 'week', or 'month' when expense_action == 'summary'")
+    is_campus: bool = Field(default=False, description="True if intent == 'campus'")
+    campus_kind: str = Field(default="food", description="'food' for cafeteria menu or 'bus' for DGIST shuttle/commuter buses")
+    campus_day: str = Field(default="today", description="'today', 'tomorrow', or 'week' for cafeteria menu")
+    campus_route_filter: str = Field(default="", description="Optional route keyword like 'A', 'B', 'тегу', 'даегу', 'техно', 'кампус'")
+    is_deadlines: bool = Field(default=False, description="True if intent == 'deadlines'")
+    deadlines_source: str = Field(default="gmail", description="'gmail' to scan recent emails, 'text' if user pasted syllabus/assignment text right in the message")
+    is_paper: bool = Field(default=False, description="True if intent == 'paper'")
+    paper_action: str = Field(default="list", description="'list' to show saved papers or 'digest' to fetch fresh arXiv papers")
+    paper_query: str = Field(default="", description="Optional search keywords for saved papers or arXiv")
+    is_docs_guard: bool = Field(default=False, description="True if intent == 'docs_guard'")
+    doc_action: str = Field(default="list", description="'list' to view tracked Korea docs or 'add' to add a document deadline")
+    doc_type: str = Field(default="other", description="One of: arc, dorm, scholarship, passport, insurance, other")
+    doc_title: str = Field(default="", description="Concise document title (e.g. 'ARC D-2', 'Общежитие', 'Паспорт')")
+    doc_expiry_iso: str = Field(default="", description="Document expiration date in YYYY-MM-DD if stated, else ''")
+    is_briefing: bool = Field(default=False, description="True if intent == 'briefing'")
+    is_group_digest: bool = Field(default=False, description="True if intent == 'group_digest'")
+    digest_hours: int = Field(default=24, description="Lookback window in hours for group digest (e.g. 6, 24, 48, 168)")
     is_email: bool = Field(default=False, description="True if intent == 'email'")
     is_pdf: bool = Field(default=False, description="True if intent == 'pdf'")
     is_portal: bool = Field(default=False, description="True if intent == 'portal'")
@@ -340,7 +371,7 @@ class EmailDraft(BaseModel):
     body: str = Field(description="Email body text")
 
 async def parse_user_intent(text: str, user_id: int | None = None) -> UserIntent:
-    """Определяет намерение пользователя (video / event_register / calendar / email / pdf / portal / group_query / обычный чат) через структурированный вывод Gemini."""
+    """Определяет намерение пользователя (video / event_register / calendar / expense / campus / email / pdf / portal / group_query / обычный чат) через структурированный вывод Gemini."""
     now_dt, tz_name, tz_offset = await asyncio.to_thread(get_user_now, user_id)
     now_str = now_dt.strftime(f"%Y-%m-%dT%H:%M:%S{tz_offset} (%A)")
     hist_txt = _recent_history_text(user_contexts[user_id], last_n=4, max_chars=1200) if user_id else ""
@@ -358,6 +389,13 @@ async def parse_user_intent(text: str, user_id: int | None = None) -> UserIntent
         if data.intent == "video": data.is_video = True
         elif data.intent == "instagram": data.is_instagram = True
         elif data.intent == "event_register": data.is_event_register = True
+        elif data.intent == "expense": data.is_expense = True
+        elif data.intent == "campus": data.is_campus = True
+        elif data.intent == "deadlines": data.is_deadlines = True
+        elif data.intent == "paper": data.is_paper = True
+        elif data.intent == "docs_guard": data.is_docs_guard = True
+        elif data.intent == "briefing": data.is_briefing = True
+        elif data.intent == "group_digest": data.is_group_digest = True
         elif data.intent == "email": data.is_email = True
         elif data.intent == "pdf": data.is_pdf = True
         elif data.intent == "portal": data.is_portal = True

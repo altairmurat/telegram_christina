@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, BigInteger, DateTime, Boolean
+from sqlalchemy import Column, Integer, String, Text, BigInteger, DateTime, Boolean, Float
 import datetime
 from database import Base
 
@@ -165,5 +165,76 @@ class EncryptedVault(Base):
     schema_version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+
+
+class DgistCafeteriaCache(Base):
+    __tablename__ = "dgist_cafeteria_cache"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    post_id = Column(String, unique=True, index=True)
+    post_url = Column(Text, nullable=True)
+    title = Column(String)
+    week_json = Column(Text)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class ExpenseRecord(Base):
+    __tablename__ = "expense_records"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id = Column(BigInteger, index=True)
+    amount = Column(Float)
+    currency = Column(String, default="KRW")
+    amount_krw = Column(Float)
+    category = Column(String, default="other")
+    description = Column(String)
+    source = Column(String, default="text")
+    spent_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class DocumentTracker(Base):
+    __tablename__ = "document_trackers"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id = Column(BigInteger, index=True)
+    doc_type = Column(String)
+    title = Column(String)
+    expiry_date = Column(String, index=True)
+    checklist_json = Column(Text)
+    notes = Column(Text, nullable=True)
+    reminded_days_json = Column(Text, default="[]")
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class ResearchPaper(Base):
+    __tablename__ = "research_papers"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id = Column(BigInteger, index=True)
+    arxiv_id = Column(String, nullable=True, index=True)
+    title = Column(String)
+    authors = Column(Text, nullable=True)
+    year = Column(String, nullable=True)
+    url = Column(Text, nullable=True)
+    summary_json = Column(Text)
+    bibtex = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class UserFeaturePref(Base):
+    __tablename__ = "user_feature_prefs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id = Column(BigInteger, unique=True, index=True)
+    briefing_enabled = Column(Boolean, default=False)
+    briefing_hour = Column(Integer, default=8)
+    briefing_minute = Column(Integer, default=30)
+    last_briefing_date = Column(String, nullable=True)
+    arxiv_keywords_json = Column(Text, nullable=True)
+    last_arxiv_digest_date = Column(String, nullable=True)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 

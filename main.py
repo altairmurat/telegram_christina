@@ -57,6 +57,25 @@ from instaswipe_handlers import (
     try_handle_instagram_file_upload, send_instaswipe_hub,
     handle_instaswipe_conversation_step
 )
+from dgist_campus import register_campus_handlers, run_food_command, run_bus_command
+from expenses_tracker import (
+    register_expense_handlers, handle_expense_conversation_step,
+    log_expense_from_intent, parse_expense_text_sync, default_currency_for_user,
+    build_expense_stats_html, parse_receipt_image_and_log
+)
+from academic_tools import (
+    ARXIV_URL_RE, register_academic_handlers, handle_academic_conversation_step,
+    handle_deadlines_from_pdf, handle_deadlines_from_text, scan_gmail_for_deadlines,
+    handle_arxiv_url, handle_paper_pdf, run_paper_command
+)
+from korea_docs_guard import (
+    register_docs_guard_handlers, handle_docs_guard_conversation_step,
+    build_docs_hub_html, add_document_from_text_or_intent
+)
+from briefing_and_digest import (
+    register_briefing_and_digest_handlers, build_morning_briefing_html,
+    run_group_digest
+)
 
 os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
 app = FastAPI()
@@ -471,7 +490,7 @@ async def show_calendar_events(event, user_id: int, creds):
     status_list = await event.reply("📅 Загружаю события из Google Календаря...")
     try:
         _, tz_name, _ = await asyncio.to_thread(get_user_now, user_id)
-        events_list = await asyncio.to_thread(list_calendar_events, creds, 10, tz_name)
+        events_list = await asyncio.to_thread(list_calendar_events, creds, max_results=10, tz_name=tz_name)
         if not events_list:
             await status_list.edit("📅 На ближайшее время событий в твоём Google Календаре не найдено.")
             return
@@ -514,10 +533,72 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
     if m_gf:
         await register_from_post_ref_or_url(client, event, user_id, user_states, form_url=m_gf.group(0).rstrip(".,;:!?"))
         return True
+    m_arxiv = ARXIV_URL_RE.search(text or "")
+    if m_arxiv:
+        await handle_arxiv_url(client, event, user_id, m_arxiv.group(0))
+        return True
     norm_trivial = re.sub(r"[!.,?~\s]+", " ", (text or "").strip().lower()).strip()
     if not norm_trivial or norm_trivial in _TRIVIAL_CHAT_WORDS:
         return False
     intent = await parse_user_intent(text, user_id=user_id)
+
+    if intent.is_expense:
+        if intent.expense_action == "summary":
+            txt, btns = await asyncio.to_thread(build_expense_stats_html, user_id, intent.expense_period or "month")
+            await event.reply(txt, parse_mode="html", buttons=btns)
+            return True
+        amt = float(intent.expense_amount or 0.0)
+        cur = intent.expense_currency or ""
+        cat = intent.expense_category or "other"
+        desc = intent.expense_description or ""
+        if amt <= 0:
+            def_cur = await asyncio.to_thread(default_currency_for_user, user_id)
+            parsed_exp = await asyncio.to_thread(parse_expense_text_sync, text, def_cur)
+            if parsed_exp.get("ok"):
+                amt = parsed_exp["amount"]
+                cur = parsed_exp["currency"]
+                cat = parsed_exp["category"]
+                desc = parsed_exp["description"]
+        if amt > 0:
+            await log_expense_from_intent(event, user_id, amt, cur, cat, desc, source="chat")
+            return True
+
+    if intent.is_campus:
+        if intent.campus_kind == "bus":
+            await run_bus_command(event, route_filter=intent.campus_route_filter or text)
+        else:
+            await run_food_command(event, day_mode=intent.campus_day or "today")
+        return True
+
+    if intent.is_deadlines:
+        if intent.deadlines_source == "text":
+            await handle_deadlines_from_text(client, event, user_id, text, source_label="текст")
+        else:
+            await scan_gmail_for_deadlines(client, event, user_id)
+        return True
+
+    if intent.is_paper:
+        arg_p = f"digest {intent.paper_query}".strip() if intent.paper_action == "digest" else (intent.paper_query or "")
+        await run_paper_command(client, event, user_id, arg_p)
+        return True
+
+    if intent.is_docs_guard:
+        if intent.doc_action == "add" and intent.doc_expiry_iso:
+            await add_document_from_text_or_intent(event, user_id, intent.doc_type, intent.doc_title, intent.doc_expiry_iso)
+        else:
+            txt, btns = await asyncio.to_thread(build_docs_hub_html, user_id)
+            await event.reply(txt, parse_mode="html", buttons=btns)
+        return True
+
+    if intent.is_briefing:
+        st = await event.reply("☀️ Собираю брифинг...")
+        txt, btns = await build_morning_briefing_html(user_id)
+        await st.edit(txt, parse_mode="html", buttons=btns, link_preview=False)
+        return True
+
+    if intent.is_group_digest:
+        await run_group_digest(client, event, hours=int(intent.digest_hours or 24), topic_name=intent.group_topic_name or "")
+        return True
     if intent.is_instagram and intent.instagram_action != "query":
         await send_instaswipe_hub(client, event, user_id, user_states)
         return True
@@ -747,8 +828,8 @@ async def on_callback(event):
     parts = data.split(":")
     action, arg1 = parts[0], parts[1] if len(parts) > 1 else ""
 
-    # Кнопки пагинации журналов DGIST, Everytime, автоподачи на лекции и InstaSwipe обрабатываются в своих модулях
-    if action in ("dgmag", "etmag", "evreg", "igvault"):
+    # Кнопки пагинации журналов DGIST, Everytime и специализированных модулей обрабатываются в своих модулях
+    if action in ("dgmag", "etmag", "evreg", "igvault", "campus", "exp", "acad", "docg", "brief"):
         return
 
     # Подробная/компактная справка
@@ -914,6 +995,11 @@ async def startup_event():
     register_event_handlers(client, user_states)
     register_instaswipe_handlers(client, user_states)
     register_everytime_handlers(client, user_states)
+    register_campus_handlers(client, user_states)
+    register_expense_handlers(client, user_states)
+    register_academic_handlers(client, user_states)
+    register_docs_guard_handlers(client, user_states)
+    register_briefing_and_digest_handlers(client, user_states)
     await client.start(bot_token=BOT_TOKEN)
     global BOT_USERNAME
     try:
@@ -928,15 +1014,19 @@ async def startup_event():
             lang_code="",
             commands=[
                 types.BotCommand("help", "Возможности и команды"),
+                types.BotCommand("briefing", "Утренний брифинг на сегодня"),
+                types.BotCommand("food", "Меню столовой DGIST"),
+                types.BotCommand("bus", "Ближайшие шаттлы DGIST"),
+                types.BotCommand("spent", "Учёт расходов (KRW/KZT/USD)"),
+                types.BotCommand("visa", "Контроль сроков ARC/визы/общаги"),
+                types.BotCommand("deadlines", "Дедлайны из Gmail или PDF"),
+                types.BotCommand("paper", "Статьи arXiv/PDF (Base Lab)"),
+                types.BotCommand("digest", "Дайджест переписки в группе"),
                 types.BotCommand("dinner", "Лекции с бесплатным ужином"),
-                types.BotCommand("register", "Заполнить форму Google Forms"),
-                types.BotCommand("everytime", "Лента DGIST Everytime с переводом"),
+                types.BotCommand("everytime", "Лента DGIST Everytime"),
                 types.BotCommand("insta", "InstaSwipe Mini App (Instagram)"),
-                types.BotCommand("calendar", "Ближайшие планы"),
-                types.BotCommand("timezone", "Часовой пояс"),
-                types.BotCommand("checkportal", "Объявления портала DGIST"),
+                types.BotCommand("calendar", "Ближайшие планы в календаре"),
                 types.BotCommand("clear", "Очистить контекст диалога"),
-                types.BotCommand("cancel", "Отменить текущий шаг"),
             ]
         ))
     except Exception as e:
@@ -1039,37 +1129,37 @@ def build_help_html(owner: bool, expanded: bool = False) -> tuple[str, list]:
         lines = [
             "🤖 <b>Что умеет Кристина</b>",
             "",
-            "• 💬 <b>Чат, фото и PDF</b> — ответы, разбор до 10 фото и документов",
-            "• 🎙 <b>Голосовые и видео</b> — понимает войсы, отвечает голосом по запросу, генерирует видео",
-            "• 📅 <b>Календарь и Gmail</b> — /calendar, /tz, /connectgoogle, черновики и напоминания",
-            "• 🎓 <b>DGIST и ивенты</b> — /everytime, /etkeywords, /dinner, /register, /myprofile",
-            "• 🔥 <b>Instagram (InstaSwipe)</b> — /insta, /connectig, /igexport",
-            "• ⚙️ <b>Управление</b> — /clear (сброс контекста), /version, /cancel",
+            "• ☀️ <b>День и группа:</b> /briefing (сводка дня), /digest (сводка чата)",
+            "• 🍱 <b>Кампус DGIST:</b> /food (меню столовой), /bus (ближайшие шаттлы)",
+            "• 💸 <b>Финансы и виза:</b> /spent (<i>«покушал 5500вон»</i>, чеки), /visa (сроки ARC/документов)",
+            "• 🔬 <b>Учёба и Base Lab:</b> /deadlines (силлабус/Gmail→календарь), /paper (arXiv/PDF + BibTeX)",
+            "• 🎓 <b>Портал и ивенты:</b> /everytime, /dinner, /register, /calendar, /insta",
+            "• 💬 <b>Чат, фото и PDF:</b> ответы, голос, PDF, /clear, /cancel",
         ]
         if owner:
-            lines.append("• 🛠 <b>Владелец</b> — /checkportal, /sendShak, /antigravity, /addAdminShak")
-        lines.append("\n<i>Нажми кнопку ниже для полного списка команд и примеров.</i>")
+            lines.append("• 🛠 <b>Владелец:</b> /checkportal, /sendShak, /antigravity, /addAdminShak")
+        lines.append("\n<i>Нажми кнопку ниже для полного списка команд.</i>")
         return "\n".join(lines), [[Button.inline("📖 Все команды и примеры", data=b"help:more")]]
 
     lines = [
         "🤖 <b>Все команды Кристины</b>",
         "",
-        "<b>Instagram (InstaSwipe):</b>",
-        "• /insta — чекер невзаимных подписок + Mini App",
-        "• /connectig — облачная авто-отписка (<code>sessionid</code>)",
-        "• /igexport — выгрузка решений (CSV/JSON)",
+        "<b>DGIST Кампус и Учёба:</b>",
+        "• /briefing [HH:MM|on|off] — утренний брифинг",
+        "• /food [сегодня|завтра|неделя] — меню столовой с портала",
+        "• /bus — ближайшие шаттлы с обратным отсчётом",
+        "• /deadlines [текст] — дедлайны из Gmail или PDF силлабуса",
+        "• /paper [url|watch темы|digest] — статьи arXiv/PDF, BibTeX и дайджест",
+        "• /dinner, /register, /myprofile — лекции и автозаполнение форм",
+        "• /everytime, /etmute, /etkeywords, /connecteverytime — Everytime",
         "",
-        "<b>DGIST, Everytime и ивенты:</b>",
-        "• /dinner — лекции с бесплатным ужином",
-        "• /register — автозаполнение Google Forms (<code>#N</code> или ссылка)",
-        "• /myprofile — профиль для автозаполнения форм",
-        "• /everytime — лента Everytime с переводом, /etmute — пуши",
-        "• /etkeywords, /connecteverytime — ключи и вход",
-        "",
-        "<b>Продуктивность и медиа:</b>",
-        "• /calendar, /tz, /connectgoogle — планы и пояс",
-        "• /topics — топики групп, /testvoice — тест голоса",
-        "• /clear — очистить память диалога, /cancel — отмена шага",
+        "<b>Корея, Финансы и Продуктивность:</b>",
+        "• /spent [week|month|csv|del ID] — расходы (можно писать «кофе 4500»)",
+        "• /visa (/docs) — контроль ARC, общаги, паспорта с чек-листами",
+        "• /digest [24h|48h топик] — краткий дайджест переписки группы",
+        "• /calendar, /tz, /connectgoogle — календарь, пояс и Gmail",
+        "• /insta, /connectig, /igexport — InstaSwipe Mini App",
+        "• /topics, /testvoice, /clear, /cancel — сервис и память",
     ]
     if owner:
         lines.extend([
@@ -1078,7 +1168,7 @@ def build_help_html(owner: bool, expanded: bool = False) -> tuple[str, list]:
             "• /checkportal, /connectmyportal, /disconnectportal",
             "• /sendShak, /antigravity, /addAdminShak, /delAdminShak",
         ])
-    lines.append("\n<i>Примеры: «кто не подписан в инсте?», «запиши в календарь завтра в 18:00», «чекни еверитайм».</i>")
+    lines.append("\n<i>Примеры: «покушал 5500вон», «что сегодня в столовой?», «когда ближайший шаттл?».</i>")
     return "\n".join(lines), [[Button.inline("🔽 Свернуть", data=b"help:less")]]
 
 
@@ -1398,6 +1488,65 @@ async def antigravity_cmd(e):
             buttons=[[Button.inline("🔌 Выйти из Antigravity", data=b"agyexit:1")]],
         )
 
+def _detect_pdf_special_mode(prompt_text: str) -> str:
+    low = (prompt_text or "").lower()
+    if any(k in low for k in ("дедлайн", "силлабус", "syllabus", "вытащи дат", "добавь дат", "deadline", "deadlines")):
+        return "deadlines"
+    if "/paper" in low or "bibtex" in low or any(k in low for k in ("разбери статью", "карточку статьи", "научная статья", "научную статью", "paper card")):
+        return "paper"
+    return ""
+
+
+def _is_receipt_prompt(prompt_text: str) -> bool:
+    low = (prompt_text or "").lower()
+    return any(k in low for k in ("чек", "в расходы", "запиши расход", "запись расход", "receipt", "영수증", "оплат", "потрат"))
+
+
+async def _process_pdf_bytes_with_prompt(event, uid: int, pdf_bytes: bytes, prompt_txt: str, fname: str, status_msg=None):
+    special = _detect_pdf_special_mode(prompt_txt)
+    if special == "deadlines":
+        if status_msg:
+            try: await status_msg.delete()
+            except Exception: pass
+        await handle_deadlines_from_pdf(client, event, uid, pdf_bytes, filename=fname)
+        return
+    if special == "paper":
+        if status_msg:
+            try: await status_msg.delete()
+            except Exception: pass
+        await handle_paper_pdf(client, event, uid, pdf_bytes, filename=fname)
+        return
+    st = status_msg or await event.reply(f"⏳ Читаю и анализирую PDF «{fname}»...")
+    if status_msg:
+        await st.edit(f"⏳ Читаю и анализирую PDF «{fname}»...")
+    try:
+        ans = await process_pdf_document(pdf_bytes, prompt_txt, filename=fname, user_id=uid)
+        await safe_edit_message(st, ans)
+    except Exception as ex:
+        await st.edit(f"❌ Ошибка обработки PDF: {ex}")
+
+
+async def _process_photo_batch_with_prompt(event, uid: int, sender, msgs: list, prompt_txt: str):
+    if _is_receipt_prompt(prompt_txt):
+        raw = await msgs[0].download_media(file=bytes)
+        if raw:
+            m_type = (getattr(getattr(msgs[0], "file", None), "mime_type", "") or "").lower()
+            await parse_receipt_image_and_log(event, uid, raw, caption=prompt_txt, mime_type=m_type or "image/jpeg")
+            return
+    is_vid, vid_prompt_en = await detect_photo_video_intent(prompt_txt)
+    if is_vid:
+        uname = getattr(sender, "username", None) if sender else None
+        img_bytes = await msgs[0].download_media(file=bytes)
+        await handle_video_generation(event, uid, uname, prompt_txt, prompt_en=vid_prompt_en, image_bytes=img_bytes)
+        return
+    st = await event.reply(f"⏳ Обрабатываю фото ({len(msgs)} шт.)...")
+    try:
+        ans = await process_telegram_images(msgs, prompt_txt, user_id=uid)
+        await safe_edit_message(st, ans)
+    except Exception as ex:
+        await st.edit(f"❌ Ошибка: {ex}")
+
+
 async def ask_gemini_with_typing(chat_id: int, text: str, user_id: int) -> str:
     """ask_gemini со статусом «печатает...»; если статус не удалось показать — просто отвечаем без него (без повторного вызова модели)."""
     called = False
@@ -1484,6 +1633,9 @@ async def necessary_task_handler(event):
     if await handle_everytime_conversation_step(event, uid, state, user_states): return
     if await handle_event_reg_conversation_step(client, event, uid, state, user_states): return
     if await handle_instaswipe_conversation_step(client, event, uid, state, user_states): return
+    if await handle_expense_conversation_step(event, uid, state, user_states): return
+    if await handle_academic_conversation_step(event, uid, state, user_states): return
+    if await handle_docs_guard_conversation_step(event, uid, state, user_states): return
 
     if state == "antigravity_mode" and is_owner(uid):
         if event.message.voice:
@@ -1586,17 +1738,7 @@ async def necessary_task_handler(event):
             return
 
         fname = pdf_data.get("filename", "document.pdf")
-        st = await event.reply(f"⏳ Читаю и анализирую PDF «{fname}»...")
-        try:
-            ans = await process_pdf_document(
-                pdf_data["bytes"],
-                prompt_txt,
-                filename=fname,
-                user_id=uid
-            )
-            await safe_edit_message(st, ans)
-        except Exception as ex:
-            await st.edit(f"❌ Ошибка обработки PDF: {ex}")
+        await _process_pdf_bytes_with_prompt(event, uid, pdf_data["bytes"], prompt_txt, fname)
         return
 
     if event.message and event.message.file:
@@ -1632,14 +1774,7 @@ async def necessary_task_handler(event):
                 return
 
             if caption:
-                await st.edit(f"⏳ Читаю и анализирую PDF «{pdf_filename}»...")
-                ans = await process_pdf_document(
-                    pdf_bytes,
-                    caption,
-                    filename=pdf_filename,
-                    user_id=uid
-                )
-                await safe_edit_message(st, ans)
+                await _process_pdf_bytes_with_prompt(event, uid, pdf_bytes, caption, pdf_filename, status_msg=st)
             else:
                 pending_pdfs[uid] = {
                     "bytes": pdf_bytes,
@@ -1648,7 +1783,7 @@ async def necessary_task_handler(event):
                 user_states[uid] = "waiting_for_pdf_prompt"
                 await st.edit(
                     f"📄 Получила PDF-документ **{pdf_filename}**!\n\n"
-                    f"Что с ним сделать? Напиши вопрос или задачу (например: *«сделай краткую выжимку»*, *«переведи на русский»*, *«ответь на вопросы...»*) — или просто отправь голосовое сообщение:"
+                    f"Что с ним сделать? (выжимка, перевод, *«дедлайны»* в календарь или *«разбери статью»* для Base Lab — текстом или голосовым):"
                 )
         except Exception as ex:
             await st.edit(f"❌ Ошибка загрузки PDF: {ex}")
@@ -1674,18 +1809,7 @@ async def necessary_task_handler(event):
         pending_captions.pop(uid, None)
         user_states.pop(uid, None)
         if msgs:
-            is_vid, vid_prompt_en = await detect_photo_video_intent(prompt_txt)
-            if is_vid:
-                uname = getattr(sender, "username", None) if sender else None
-                img_bytes = await msgs[0].download_media(file=bytes)
-                await handle_video_generation(event, uid, uname, prompt_txt, prompt_en=vid_prompt_en, image_bytes=img_bytes)
-                return
-            st = await event.reply(f"⏳ Обрабатываю фото ({len(msgs)} шт.)...")
-            try:
-                ans = await process_telegram_images(msgs, prompt_txt, user_id=uid)
-                await safe_edit_message(st, ans)
-            except Exception as ex:
-                await st.edit(f"❌ Ошибка: {ex}")
+            await _process_photo_batch_with_prompt(event, uid, sender, msgs, prompt_txt)
         return
 
     if event.message.voice:
@@ -1724,19 +1848,8 @@ async def necessary_task_handler(event):
                 msgs = list(pending_photos.pop(u, []))
                 user_states.pop(u, None)
                 if msgs:
-                    is_vid, vid_prompt_en = await detect_photo_video_intent(cap)
-                    if is_vid:
-                        snd = await ev.get_sender()
-                        uname = getattr(snd, "username", None) if snd else None
-                        img_bytes = await msgs[0].download_media(file=bytes)
-                        await handle_video_generation(ev, u, uname, cap, prompt_en=vid_prompt_en, image_bytes=img_bytes)
-                        return
-                    st = await ev.reply(f"⏳ Обрабатываю фото ({len(msgs)} шт.)...")
-                    try:
-                        ans = await process_telegram_images(msgs, cap, user_id=u)
-                        await safe_edit_message(st, ans)
-                    except Exception as ex:
-                        await st.edit(f"❌ Ошибка: {ex}")
+                    snd = await ev.get_sender()
+                    await _process_photo_batch_with_prompt(ev, u, snd, msgs, cap)
             else:
                 user_states[u] = "waiting_for_imageprompt"
                 await ev.reply(f"📸 Получила фото ({len(pending_photos[u])}/10 шт.)! Что с ними сделать?")

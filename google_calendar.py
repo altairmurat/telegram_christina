@@ -165,7 +165,8 @@ def list_calendar_events(
     """Возвращает список ближайших событий из Google Календаря."""
     service = build_calendar_service(creds)
     now_utc = datetime.now(timezone.utc).isoformat()
-    t_min = _ensure_rfc3339(time_min_iso, tz_name) if time_min_iso else now_utc
+    dt_min = _to_aware(time_min_iso, tz_name) if time_min_iso else None
+    t_min = dt_min.isoformat() if dt_min else now_utc
 
     kwargs = {
         "calendarId": "primary",
@@ -175,7 +176,9 @@ def list_calendar_events(
         "orderBy": "startTime"
     }
     if time_max_iso:
-        kwargs["timeMax"] = _ensure_rfc3339(time_max_iso, tz_name)
+        dt_max = _to_aware(time_max_iso, tz_name)
+        if dt_max:
+            kwargs["timeMax"] = dt_max.isoformat()
 
     res = service.events().list(**kwargs).execute()
     items = res.get("items", [])
