@@ -19,8 +19,10 @@ import json
 import os
 import re
 import secrets
+import urllib.parse
 from typing import Any
 
+import requests
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
@@ -1028,6 +1030,7 @@ async def _run_parse_and_plan_for_job(
     status_msg=None,
     is_auto: bool = False,
     post_text: str = "",
+    auto_submit_if_complete: bool = False,
 ):
     uid = int(job["uid"])
     chat_id = int(job["chat_id"])
@@ -1129,12 +1132,15 @@ async def _run_parse_and_plan_for_job(
 
     if missing_fields:
         # Шаг 2б: Спрашиваем недостающие поля и ждём ответа
-        user_states[uid] = ("waiting_for_event_form_info", job_id)
+        user_states[uid] = ("waiting_for_event_form_info", job_id, bool(auto_submit_if_complete))
         txt, btns = build_missing_info_message(updated)
         if status_msg:
             await status_msg.edit(txt, parse_mode="html", buttons=btns, link_preview=False)
         else:
             await client.send_message(chat_id, txt, parse_mode="html", buttons=btns, link_preview=False, reply_to=reply_to)
+    elif auto_submit_if_complete:
+        # Явный запрос пользователя и все поля заполнены из профиля -> сразу отправляем!
+        await execute_submission_and_notify(client, updated, user_states, status_msg=status_msg)
     else:
         # Шаг 3: Все поля заполнены -> отправляем на проверку!
         user_states[uid] = ("waiting_for_event_approval", job_id)
@@ -1158,6 +1164,7 @@ async def start_event_registration_flow(
     reply_to: int | None = None,
     status_msg=None,
     is_auto: bool = False,
+    auto_submit_if_complete: bool = False,
 ):
     """Запускает полный 6-шаговый процесс регистрации на лекцию/форму (с поддержкой очереди)."""
     event_info = event_info or {}
@@ -1205,6 +1212,7 @@ async def start_event_registration_flow(
         status_msg=status_msg,
         is_auto=is_auto,
         post_text=post_text,
+        auto_submit_if_complete=auto_submit_if_complete,
     )
     return job
 
@@ -1340,10 +1348,21 @@ async def _execute_submission(client, job: dict, user_states: dict, status_msg=N
 
     if res.get("ok"):
         await asyncio.to_thread(update_event_registration, job_id, status="submitted", error_message="")
-        # Шаг 6: Точное уведомление в формате, который просил пользователь
+        # Шаг 6: Точное уведомление + краткая сводка отправленных полей
+        field_titles = {str(f.get("entry_id")): (f.get("title") or "") for f in fields if isinstance(f, dict)}
+        submitted_lines = []
+        for eid, ans in (answers or {}).items():
+            disp = _format_answer_display(ans)
+            if not disp:
+                continue
+            lbl = (ans.get("label_ru") if isinstance(ans, dict) else "") or field_titles.get(str(eid)) or str(eid)
+            submitted_lines.append(f"• {html.escape(str(lbl)[:55])}: <code>{html.escape(disp[:90])}</code>")
+            if len(submitted_lines) >= 8:
+                break
+        details_block = ("\n\n📋 <b>Отправленные данные:</b>\n" + "\n".join(submitted_lines)) if submitted_lines else ""
         done_txt = (
             f"✅ <b>Записала вас на {html.escape(title)}</b> — "
-            f"<b>{html.escape(dt)}</b>, место: <b>{html.escape(venue)}</b>"
+            f"<b>{html.escape(dt)}</b>, место: <b>{html.escape(venue)}</b>{details_block}"
         )
         btns = [[Button.inline("📅 Добавить в Google Календарь", data=f"evreg:cal:{job_id}".encode("utf-8"))]]
         await status_msg.edit(done_txt, parse_mode="html", buttons=btns, link_preview=False)
@@ -1389,14 +1408,373 @@ async def execute_cancellation_and_notify(client, job: dict, user_states: dict, 
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _load_cached_portal_posts(uid: int) -> list[dict]:
+    posts: list[dict] = []
+    seen_pids: set[str] = set()
+    try:
+        import llm
+        ram_posts = list(getattr(llm, "_portal_posts_cache", {}).get(int(uid)) or [])
+        for p in ram_posts:
+            if isinstance(p, dict):
+                posts.append(p)
+                pid = str(p.get("post_id") or "")
+                if pid:
+                    seen_pids.add(pid)
+    except Exception:
+        pass
     try:
         from dgist_accounts import load_dgist_seen_ids
         seen = load_dgist_seen_ids(uid)
         if isinstance(seen, dict):
-            return list(seen.get("__recent_posts__") or [])
+            for p in (seen.get("__recent_posts__") or []):
+                if not isinstance(p, dict):
+                    continue
+                pid = str(p.get("post_id") or "")
+                if pid and pid in seen_pids:
+                    continue
+                posts.append(p)
+                if pid:
+                    seen_pids.add(pid)
     except Exception:
         pass
-    return []
+    return posts
+
+
+_REF_STOP_WORDS = frozenset({
+    "вот", "это", "этот", "эта", "эти", "эту", "этом", "туда", "сюда", "там",
+    "ивент", "пост", "мероприятие", "мероприятия", "лекция", "лекцию", "лекции",
+    "семинар", "запиши", "записаться", "зарегистрируй", "зарегистрироваться",
+    "подай", "заявку", "меня", "нас", "про", "на", "по", "к", "от", "для", "или",
+    "пожалуйста", "плиз", "быстро", "сразу", "автоматом", "номер", "новость",
+    "давай", "добавь", "календарь", "event", "post", "register",
+})
+
+_POST_NUM_PATTERNS = (
+    re.compile(
+        r"(?:#|№|пост\s*|ивент\s*|мероприяти[еяю]\s*|лекци[яию]\s*|номер\s*|новост[ьи]\s*|запиш\S*\s+(?:на\s+)?)(\d{1,2})\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(\d{1,2})(?:-?[йяегому]+)?\s*(?:пост|ивент|мероприяти|лекци|номер|новост)",
+        re.I,
+    ),
+    re.compile(r"^\s*(\d{1,2})\s*$"),
+)
+
+
+def _extract_post_num_from_ref(ref: str) -> int | None:
+    for pat in _POST_NUM_PATTERNS:
+        m = pat.search(ref or "")
+        if m:
+            try:
+                return int(m.group(1))
+            except Exception:
+                pass
+    return None
+
+
+def _synthesize_post_from_text(pid: str, raw_text: str) -> dict:
+    urls = [m.group(0).rstrip(".,;:!?)\"'<>]") for m in re.finditer(r"https?://[^\s<>\"')\]}]+", raw_text or "")]
+    post_url = next((u for u in urls if "stuecm.dgist.ac.kr" in u.lower()), "")
+    links = [{"label": "Ссылка", "url": u} for u in urls if u != post_url]
+    first_line = next((ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()), "Пост DGIST")
+    return {
+        "post_id": pid,
+        "title": re.sub(r"^#\d{1,2}\s*", "", first_line)[:160],
+        "summary": (raw_text or "")[:320],
+        "full_text": (raw_text or "")[:4500],
+        "post_url": post_url,
+        "links": links,
+        "date": "",
+    }
+
+
+async def extract_reply_context(event) -> str:
+    """Извлекает текст реплайнутого сообщения с раскрытыми URL-сущностями (NOTIWR_NO и формы)."""
+    if not getattr(event, "is_reply", False):
+        return ""
+    try:
+        reply_msg = await event.get_reply_message()
+    except Exception:
+        return ""
+    if not reply_msg:
+        return ""
+    raw = (getattr(reply_msg, "raw_text", None) or getattr(reply_msg, "message", None) or "").strip()
+    if not raw:
+        return ""
+    entities = getattr(reply_msg, "entities", None) or []
+    url_spans: list[tuple[int, str]] = []
+    for ent in entities:
+        u = getattr(ent, "url", None)
+        if u:
+            off = int(getattr(ent, "offset", 0))
+            ln = int(getattr(ent, "length", 0))
+            url_spans.append((off + ln, str(u)))
+    if url_spans:
+        try:
+            u16 = bytearray(raw.encode("utf-16-le"))
+            for end_cu, url in sorted(url_spans, key=lambda x: x[0], reverse=True):
+                byte_pos = max(0, min(len(u16), end_cu * 2))
+                insert_bytes = f" ({url})".encode("utf-16-le")
+                u16[byte_pos:byte_pos] = insert_bytes
+            raw = u16.decode("utf-16-le", errors="ignore")
+        except Exception:
+            tail = " ".join(u for _, u in url_spans if u not in raw)
+            if tail:
+                raw = f"{raw}\n{tail}"
+    return raw[:2500]
+
+
+def resolve_portal_post_by_ref(
+    uid: int,
+    post_ref: str = "",
+    reply_text: str = "",
+    posts: list[dict] | None = None,
+) -> tuple[dict | None, int | None]:
+    """
+    Надёжно находит объявление портала DGIST по номеру поста (#N), ID (NOTIWR_NO),
+    содержимому реплайнутого сообщения или осмысленным ключевым словам.
+    """
+    posts = posts if posts is not None else _load_cached_portal_posts(uid)
+    ref = (post_ref or "").strip()
+
+    def _find_by_pid(pid_str: str) -> tuple[dict | None, int | None]:
+        for idx, p in enumerate(posts, 1):
+            if str(p.get("post_id") or "") == str(pid_str):
+                return p, idx
+        return None, None
+
+    # Парсим маппинг #N -> block/NOTIWR_NO из реплайнутого сообщения журнала
+    reply_num_to_pid: dict[int, str] = {}
+    reply_num_to_block: dict[int, str] = {}
+    if reply_text:
+        matches = list(re.finditer(r"(?:^|\n)\s*#(\d{1,2})\b", reply_text))
+        for i, m in enumerate(matches):
+            num = int(m.group(1))
+            start = m.start()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(reply_text)
+            blk = reply_text[start:end]
+            reply_num_to_block[num] = blk
+            m_pid = re.search(r"NOTIWR_NO=(\d+)", blk, re.I)
+            if m_pid:
+                reply_num_to_pid[num] = m_pid.group(1)
+
+    # 1. Прямой NOTIWR_NO или 5-7-значный post_id в post_ref
+    m_noti = re.search(r"NOTIWR_NO=(\d+)", ref, re.I)
+    if m_noti:
+        p, idx = _find_by_pid(m_noti.group(1))
+        if p:
+            return p, idx
+        return _synthesize_post_from_text(m_noti.group(1), reply_text or ref), None
+
+    for m_id in re.finditer(r"\b(\d{5,7})\b", ref):
+        p, idx = _find_by_pid(m_id.group(1))
+        if p:
+            return p, idx
+
+    # 2. Номер поста/ивента (#5, 11 ивент, пост 3)
+    ref_num = _extract_post_num_from_ref(ref)
+    if ref_num is not None:
+        pid_rep = reply_num_to_pid.get(ref_num)
+        if pid_rep:
+            p, idx = _find_by_pid(pid_rep)
+            if p:
+                return p, idx
+            return _synthesize_post_from_text(pid_rep, reply_num_to_block.get(ref_num, "")), ref_num
+        if 1 <= ref_num <= len(posts):
+            return posts[ref_num - 1], ref_num
+
+    # 3. Если пользователь ответил на конкретное сообщение с одним постом («вот запиши на этот ивент»)
+    if reply_text:
+        all_pids = list(dict.fromkeys(re.findall(r"NOTIWR_NO=(\d+)", reply_text, re.I)))
+        if len(all_pids) == 1:
+            p, idx = _find_by_pid(all_pids[0])
+            if p:
+                return p, idx
+            return _synthesize_post_from_text(all_pids[0], reply_text), None
+        if len(reply_num_to_block) == 1:
+            only_num = next(iter(reply_num_to_block))
+            if 1 <= only_num <= len(posts):
+                return posts[only_num - 1], only_num
+        rep_low = reply_text.lower()
+        for idx, p in enumerate(posts, 1):
+            t_low = (p.get("title") or "").strip().lower()
+            if len(t_low) >= 12 and t_low in rep_low:
+                return p, idx
+
+    # 4. Поиск по осмысленным ключевым словам (без стоп-слов вроде «этот ивент», «запиши»)
+    if ref and posts:
+        ref_low = ref.lower()
+        tokens = [
+            t for t in re.split(r"\W+", ref_low)
+            if len(t) >= 3 and t not in _REF_STOP_WORDS and not t.isdigit()
+        ]
+        if tokens:
+            phrase = " ".join(tokens)
+            if len(phrase) >= 4:
+                for idx, p in enumerate(posts, 1):
+                    hay = ((p.get("title") or "") + " " + (p.get("summary") or "") + " " + (p.get("full_text") or "")).lower()
+                    if phrase in hay:
+                        return p, idx
+            best_score, best_p, best_idx = 0, None, None
+            for idx, p in enumerate(posts, 1):
+                hay = ((p.get("title") or "") + " " + (p.get("summary") or "")).lower()
+                score = sum(1 for t in tokens if t in hay)
+                if score > best_score:
+                    best_score, best_p, best_idx = score, p, idx
+            if best_score > 0:
+                return best_p, best_idx
+
+    return None, None
+
+
+def _try_find_registration_url_live_sync(uid: int, post: dict) -> str:
+    """
+    Пытается вживую дозагрузить страницу поста DGIST (и при необходимости прочитать постер через Gemini Vision),
+    если в кэше поста не оказалось прямой текстовой ссылки на форму. Никогда не падает при протухшей куке.
+    """
+    post_url = (post.get("post_url") or "").strip()
+    if not post_url:
+        return ""
+    try:
+        from bs4 import BeautifulSoup
+        from dgist_accounts import load_dgist_session
+        import dgist_monitor
+
+        sess_data = load_dgist_session(uid)
+        cookie = (sess_data or {}).get("session_cookie", "").strip()
+        if not cookie:
+            return ""
+
+        sess = requests.Session()
+        sess.headers.update(dict(dgist_monitor.HEADERS))
+        sess.headers["Cookie"] = cookie
+        sess.headers["Referer"] = post_url
+
+        resp = sess.get(post_url, timeout=15)
+        if resp.status_code != 200 or dgist_monitor.looks_like_login_page(resp.text, resp.url):
+            return ""
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        eng = soup.select_one("tr#cntn_eng_view")
+        kor = soup.select_one("tr#cntn_kor_view")
+        body = soup.select_one("td.boardViewBody")
+
+        live_links: list[dict] = []
+        seen_urls: set[str] = set()
+        for node in (eng, kor, body):
+            if not node:
+                continue
+            for lk in dgist_monitor._extract_links_and_enrich_html(node):
+                u = lk.get("url", "")
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    live_links.append(lk)
+
+        full_text = soup.get_text("\n", strip=True)
+        found = extract_registration_urls_from_post({"links": live_links, "full_text": full_text})
+        if found:
+            return found[0]
+
+        # Проверяем изображения/постеры из поста через Gemini Vision на напечатанный URL
+        if not _genai_client:
+            return ""
+        img_urls: list[str] = list(post.get("images") or [])
+        for node in (eng, kor, body):
+            if not node:
+                continue
+            for img in node.find_all("img", src=True):
+                src = (img.get("src") or "").strip()
+                if not src or src.lower().startswith("data:"):
+                    continue
+                full_src = urllib.parse.urljoin(post_url, src)
+                if any(skip in full_src.lower() for skip in ("/icon", "btn_", "bullet", "blank.", "spacer")):
+                    continue
+                if full_src not in img_urls:
+                    img_urls.append(full_src)
+
+        for img_u in img_urls[:2]:
+            try:
+                ir = sess.get(img_u, timeout=12)
+                ct = (ir.headers.get("Content-Type") or "").lower()
+                if ir.status_code != 200 or not ir.content or len(ir.content) > 5 * 1024 * 1024:
+                    continue
+                if not (ct.startswith("image/") or re.search(r"\.(?:png|jpe?g|webp|gif)(?:\?|$)", img_u, re.I)):
+                    continue
+                mime = ct.split(";")[0].strip() if ct.startswith("image/") else "image/jpeg"
+                res = _genai_client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=[
+                        types.Part.from_bytes(data=ir.content, mime_type=mime),
+                        (
+                            "Look at this university event poster/image. If there is a printed registration URL "
+                            "(e.g. docs.google.com/forms, forms.gle, bit.ly, naver.me, forms.office.com, url.kr, etc.), "
+                            "output ONLY that exact full URL starting with http. If there is NO printed URL, output NONE."
+                        ),
+                    ],
+                )
+                ans = (res.text or "").strip().strip("`<>\"'.,;")
+                m_u = re.search(r"https?://[^\s<>\"')\]}]+", ans)
+                if m_u:
+                    cand = m_u.group(0).rstrip(".,;:!?)\"'<>]")
+                    if "stuecm.dgist.ac.kr/s/potal_board" not in cand.lower():
+                        return cand
+            except Exception:
+                continue
+    except Exception:
+        return ""
+    return ""
+
+
+def _add_dgist_event_to_calendar_sync(
+    uid: int,
+    title: str,
+    event_datetime: str,
+    venue: str = "",
+    description: str = "",
+    link_url: str = "",
+    fallback_date: str = "",
+) -> tuple[dict | None, str]:
+    """Добавляет DGIST-мероприятие в Google Календарь (в часовом поясе Asia/Seoul) и планирует Telegram-напоминание."""
+    from google_calendar import create_calendar_event, schedule_telegram_reminder, _ensure_rfc3339, load_user_creds
+    from timezone_helper import get_user_now
+
+    creds = load_user_creds(uid)
+    if not creds:
+        return None, "no_creds"
+
+    now_dt, _, tz_offset = get_user_now(uid)
+    now_str = now_dt.strftime(f"%Y-%m-%dT%H:%M:%S{tz_offset} (%A)")
+    start_iso, end_iso = parse_event_datetime_to_iso_sync(event_datetime or fallback_date, now_str)
+    if not start_iso:
+        return None, "no_datetime"
+
+    cal_tz = "Asia/Seoul"
+    start_rfc = _ensure_rfc3339(start_iso, cal_tz)
+    end_rfc = _ensure_rfc3339(end_iso, cal_tz) if end_iso else ""
+    desc = f"Место: {venue}\n{description}\nСсылка: {link_url}".strip()
+    ev_title = (title or "Мероприятие DGIST").strip()
+
+    created = create_calendar_event(
+        creds,
+        ev_title,
+        start_rfc,
+        end_rfc,
+        desc,
+        False,
+        [30],
+        cal_tz,
+    )
+    rem_title = f"{ev_title} ({venue})" if venue else ev_title
+    schedule_telegram_reminder(
+        telegram_user_id=uid,
+        title=rem_title,
+        start_iso=start_rfc,
+        is_important=False,
+        event_id=created.get("id"),
+        minutes_before=30,
+        tz_name=cal_tz,
+    )
+    return {"event": created, "title": ev_title}, "ok"
 
 
 async def scan_and_register_dinner_events(client, event, uid: int, user_states: dict):
@@ -1499,17 +1877,23 @@ async def register_from_post_ref_or_url(
     user_states: dict,
     post_ref: str = "",
     form_url: str = "",
+    reply_text: str = "",
+    auto_submit: bool = True,
 ):
-    """Запускает автозаполнение формы по прямой ссылке Google Forms ИЛИ по номеру/названию поста из журнала DGIST."""
+    """Запускает автозаполнение (и автоотправку при auto_submit=True) по прямой ссылке или номеру/названию поста DGIST."""
     clean_url = (form_url or "").strip()
     if not clean_url and post_ref:
         m_url = re.search(r"https?://[^\s<>\"')\]}]+", post_ref)
-        if m_url:
+        if m_url and "stuecm.dgist.ac.kr/s/potal_board" not in m_url.group(0).lower():
             clean_url = m_url.group(0).rstrip(".,;:!?")
+    if not clean_url and reply_text and _extract_post_num_from_ref(post_ref or "") is None:
+        m_rep_gf = re.search(r"https?://(?:docs\.google\.com/forms/[^\s<>\"')\]}]+|forms\.gle/[^\s<>\"')\]}]+)", reply_text, re.I)
+        if m_rep_gf:
+            clean_url = m_rep_gf.group(0).rstrip(".,;:!?")
 
     # 1. Если передана прямая ссылка — сразу открываем её
     if clean_url:
-        st = await event.reply("🔍 Открываю форму регистрации и анализирую поля...")
+        st = await event.reply("🔍 Открываю форму регистрации и заполняю твои данные...")
         await start_event_registration_flow(
             client=client,
             chat_id=event.chat_id,
@@ -1520,50 +1904,27 @@ async def register_from_post_ref_or_url(
             reply_to=event.id,
             status_msg=st,
             is_auto=False,
+            auto_submit_if_complete=auto_submit,
         )
         return
 
-    # 2. Иначе ищем пост в сохранённых постах портала DGIST (по номеру #N или ключевым словам)
+    # 2. Иначе ищем пост в сохранённых постах портала DGIST (по номеру #N, реплаю или ключевым словам)
     if not _is_owner(uid):
         await event.reply("Пришли ссылку на Google Forms (например: `/register https://forms.gle/...`).")
         return
 
     posts = await asyncio.to_thread(_load_cached_portal_posts, uid)
-    if not posts:
-        await event.reply("📭 Список постов DGIST пуст. Сначала запусти /checkportal или пришли прямую ссылку на Google Forms!")
-        return
-
-    target_post = None
-    ref = (post_ref or "").strip()
-    m_num = re.search(r"(?:#|№|пост\s*|номер\s*|новость\s*)?(\d{1,2})\b", ref, re.I)
-    if m_num:
-        idx = int(m_num.group(1))
-        if 1 <= idx <= len(posts):
-            target_post = posts[idx - 1]
-
-    if not target_post and ref:
-        ref_low = ref.lower()
-        for p in posts:
-            hay = ((p.get("title") or "") + " " + (p.get("summary") or "") + " " + (p.get("full_text") or "")).lower()
-            if ref_low in hay:
-                target_post = p
-                break
-        if not target_post:
-            tokens = [t for t in re.split(r"\W+", ref_low) if len(t) >= 3]
-            if tokens:
-                best_score, best_p = 0, None
-                for p in posts:
-                    hay = ((p.get("title") or "") + " " + (p.get("summary") or "")).lower()
-                    score = sum(1 for t in tokens if t in hay)
-                    if score > best_score:
-                        best_score, best_p = score, p
-                if best_score > 0:
-                    target_post = best_p
+    target_post, matched_idx = await asyncio.to_thread(resolve_portal_post_by_ref, uid, post_ref, reply_text, posts)
 
     if not target_post:
+        if not posts and not reply_text:
+            await event.reply("📭 Список постов DGIST пуст. Сначала запусти /checkportal или пришли прямую ссылку на Google Forms!")
+            return
+        reply_nums = re.findall(r"(?:^|\n)\s*#(\d{1,2})\b", reply_text or "")
+        hint = f" (например, <code>#{(reply_nums[0])}</code>)" if reply_nums else ""
         await event.reply(
-            "🤔 Не смогла понять, на какой именно пост записаться.\n"
-            "Укажи номер поста из журнала (<code>/register #24</code> или <i>«запиши меня на пост #24»</i>), "
+            f"🤔 Не смогла понять, на какой именно пост записаться{hint}.\n"
+            "Укажи номер поста из журнала (<code>/register #5</code> или <i>«запиши на пост #5»</i>), "
             "скинь ссылку на Google Forms или нажми /dinner.",
             parse_mode="html",
         )
@@ -1571,14 +1932,40 @@ async def register_from_post_ref_or_url(
 
     urls = extract_registration_urls_from_post(target_post)
     if not urls:
-        await event.reply(
-            f"😕 В посте «<b>{html.escape(target_post.get('title', ''))}</b>» не найдена ссылка на форму регистрации.",
-            parse_mode="html",
+        live_url = await asyncio.to_thread(_try_find_registration_url_live_sync, uid, target_post)
+        if live_url:
+            urls = [live_url]
+
+    info = await asyncio.to_thread(analyze_post_for_dinner_sync, target_post)
+    if not urls and info.get("registration_url"):
+        reg_u = str(info["registration_url"]).strip()
+        if reg_u.startswith("http") and "stuecm.dgist.ac.kr/s/potal_board" not in reg_u.lower():
+            urls = [reg_u]
+
+    if not urls:
+        ev_title = html.escape(info.get("event_title") or target_post.get("title") or "Мероприятие DGIST")
+        ev_dt = html.escape(info.get("event_datetime") or target_post.get("date") or "см. пост")
+        ev_venue = html.escape(info.get("event_venue") or "DGIST / см. пост")
+        ev_desc = html.escape((info.get("event_short_desc") or target_post.get("summary") or "")[:350])
+        post_u = target_post.get("post_url") or ""
+        pid = str(target_post.get("post_id") or "")
+        num_tag = f"#{matched_idx} · " if matched_idx else ""
+        msg = (
+            f"ℹ️ <b>{num_tag}{ev_title}</b>\n"
+            f"📅 <b>Дата и время:</b> {ev_dt}\n"
+            f"📍 <b>Место:</b> {ev_venue}\n"
+            + (f"📝 {ev_desc}\n\n" if ev_desc else "\n")
+            + "😕 В этом объявлении нет онлайн-формы регистрации (скорее всего, вход свободный на месте или запись по QR на постере)."
         )
+        btns = []
+        if pid:
+            btns.append([Button.inline("📅 Добавить в Google Календарь", data=f"evreg:calpost:{pid}".encode("utf-8"))])
+        if post_u:
+            btns.append([Button.url("📰 Открыть пост на портале", post_u)])
+        await event.reply(msg, parse_mode="html", buttons=btns or None, link_preview=False)
         return
 
-    st = await event.reply("🔍 Нашла ссылку в посте! Открываю форму и заполняю твои данные...")
-    info = await asyncio.to_thread(analyze_post_for_dinner_sync, target_post)
+    st = await event.reply("🔍 Нашла ссылку в посте! Открываю форму, заполняю твои данные и отправляю...")
     await start_event_registration_flow(
         client=client,
         chat_id=event.chat_id,
@@ -1592,6 +1979,7 @@ async def register_from_post_ref_or_url(
         reply_to=event.id,
         status_msg=st,
         is_auto=False,
+        auto_submit_if_complete=auto_submit,
     )
 
 
@@ -1663,6 +2051,7 @@ async def handle_event_reg_conversation_step(client, event, uid: int, state, use
         return True
 
     mode, job_id = state[0], state[1]
+    auto_submit_flag = bool(state[2]) if len(state) >= 3 else False
     job = await asyncio.to_thread(get_event_registration, job_id)
     if not job or job.get("status") not in ("waiting_info", "awaiting_approval"):
         user_states.pop(uid, None)
@@ -1714,9 +2103,11 @@ async def handle_event_reg_conversation_step(client, event, uid: int, state, use
         )
 
         if still_missing:
-            user_states[uid] = ("waiting_for_event_form_info", job_id)
+            user_states[uid] = ("waiting_for_event_form_info", job_id, auto_submit_flag)
             txt, btns = build_missing_info_message(updated)
             await st.edit("👍 Часть данных записала! Осталось уточнить:\n\n" + txt, parse_mode="html", buttons=btns, link_preview=False)
+        elif auto_submit_flag:
+            await execute_submission_and_notify(client, updated, user_states, status_msg=st)
         else:
             # Все данные собраны -> Шаг 3: отправляем на проверку!
             user_states[uid] = ("waiting_for_event_approval", job_id)
@@ -1794,7 +2185,8 @@ def register_event_handlers(client, user_states: dict):
     @client.on(events.NewMessage(pattern=r'(?i)^/(register|apply|reg)(@\w+)?(?:\s+([\s\S]*))?$'))
     async def register_cmd(e):
         arg = (e.pattern_match.group(3) or "").strip()
-        if not arg:
+        rep_txt = await extract_reply_context(e)
+        if not arg and not rep_txt:
             await e.reply(
                 "📝 <b>Автозаполнение и подача заявок на лекции</b>\n\n"
                 "• <code>/dinner</code> — найти лекции с бесплатным ужином на портале DGIST и подготовить заявку\n"
@@ -1804,7 +2196,9 @@ def register_event_handlers(client, user_states: dict):
                 parse_mode="html",
             )
             return
-        await register_from_post_ref_or_url(client, e, e.sender_id, user_states, post_ref=arg)
+        await register_from_post_ref_or_url(
+            client, e, e.sender_id, user_states, post_ref=arg, reply_text=rep_txt, auto_submit=True
+        )
 
     @client.on(events.NewMessage(pattern=r'(?i)^/(myprofile|profile)(@\w+)?(?:\s+([\s\S]*))?$'))
     async def myprofile_cmd(e):
@@ -1863,9 +2257,13 @@ def register_event_handlers(client, user_states: dict):
                 return await event.answer("Пост устарел — обнови журнал командой /checkportal", alert=True)
             urls = extract_registration_urls_from_post(target_post)
             if not urls:
+                live_u = await asyncio.to_thread(_try_find_registration_url_live_sync, uid, target_post)
+                if live_u:
+                    urls = [live_u]
+            if not urls:
                 return await event.answer("В этом посте не найдена ссылка для регистрации.", alert=True)
-            await event.answer("Открываю форму...")
-            st = await event.respond("🔍 Захожу в форму регистрации и подготавливаю твои данные...")
+            await event.answer("Открываю и заполняю форму...")
+            st = await event.respond("🔍 Захожу в форму регистрации, заполняю твои данные и отправляю...")
             info = await asyncio.to_thread(analyze_post_for_dinner_sync, target_post)
             await start_event_registration_flow(
                 client=client,
@@ -1879,7 +2277,46 @@ def register_event_handlers(client, user_states: dict):
                 post_text=target_post.get("full_text") or "",
                 status_msg=st,
                 is_auto=False,
+                auto_submit_if_complete=True,
             )
+            return
+
+        # Добавление поста DGIST прямо в Google Календарь
+        if action == "calpost":
+            if not _is_owner(uid):
+                return await event.answer("⛔ Доступно только владельцу бота.", alert=True)
+            posts = await asyncio.to_thread(_load_cached_portal_posts, uid)
+            target_post = next((p for p in posts if str(p.get("post_id")) == str(arg)), None)
+            if not target_post:
+                return await event.answer("Пост устарел — обнови журнал командой /checkportal", alert=True)
+            await event.answer("Добавляю в Google Календарь...")
+            try:
+                info = await asyncio.to_thread(analyze_post_for_dinner_sync, target_post)
+                res_cal, status_cal = await asyncio.to_thread(
+                    _add_dgist_event_to_calendar_sync,
+                    uid,
+                    info.get("event_title") or target_post.get("title") or "Мероприятие DGIST",
+                    info.get("event_datetime") or "",
+                    info.get("event_venue") or "",
+                    info.get("event_short_desc") or target_post.get("summary") or "",
+                    target_post.get("post_url") or "",
+                    target_post.get("date") or "",
+                )
+                if status_cal == "no_creds":
+                    await event.respond("📅 Сначала подключи Google Календарь через /connectgoogle.")
+                    return
+                if status_cal == "no_datetime":
+                    await event.respond("⚠️ Не удалось точно распознать дату/время для календаря — добавь вручную фразой «запиши в календарь ...».")
+                    return
+                ev_link = (res_cal.get("event") or {}).get("htmlLink", "")
+                await event.respond(
+                    f"📅 Добавила «<b>{html.escape(res_cal.get('title', ''))}</b>» в Google Календарь (KST) и поставила напоминание за 30 минут!"
+                    + (f"\n🔗 <a href=\"{html.escape(ev_link, quote=True)}\">Открыть событие</a>" if ev_link else ""),
+                    parse_mode="html",
+                    link_preview=False,
+                )
+            except Exception as ex:
+                await event.respond(f"❌ Не удалось добавить в календарь: {html.escape(str(ex))}", parse_mode="html")
             return
 
         # Действия с конкретной заявкой job_id
@@ -1930,54 +2367,28 @@ def register_event_handlers(client, user_states: dict):
         if action == "cal":
             await event.answer("Добавляю в Google Календарь...")
             try:
-                from google_calendar import create_calendar_event, schedule_telegram_reminder, _ensure_rfc3339, load_user_creds
-                from timezone_helper import get_user_now
-                creds = await asyncio.to_thread(load_user_creds, uid)
-                if not creds:
+                res_cal, status_cal = await asyncio.to_thread(
+                    _add_dgist_event_to_calendar_sync,
+                    uid,
+                    job.get("event_title") or "Лекция DGIST",
+                    job.get("event_datetime") or "",
+                    job.get("event_venue") or "",
+                    job.get("event_description") or "",
+                    job.get("form_url") or "",
+                )
+                if status_cal == "no_creds":
                     await event.respond("📅 Сначала подключи Google Календарь через /connectgoogle.")
                     return
-                now_dt, tz_name, tz_offset = await asyncio.to_thread(get_user_now, uid)
-                now_str = now_dt.strftime(f"%Y-%m-%dT%H:%M:%S{tz_offset} (%A)")
-                start_iso, end_iso = await asyncio.to_thread(
-                    parse_event_datetime_to_iso_sync,
-                    job.get("event_datetime") or "",
-                    now_str,
-                )
-                if not start_iso:
+                if status_cal == "no_datetime":
                     await event.respond("⚠️ Не удалось точно распознать дату/время для календаря — добавь вручную фразой «запиши в календарь ...».")
                     return
-                # Мероприятие проходит в Корее: фиксируем время как Asia/Seoul, даже если у пользователя другой пояс
-                start_iso = _ensure_rfc3339(start_iso, "Asia/Seoul")
-                end_iso = _ensure_rfc3339(end_iso, "Asia/Seoul") if end_iso else ""
-                desc = f"Место: {job.get('event_venue', '')}\n{job.get('event_description', '')}\nФорма: {job.get('form_url', '')}"
-                created = await asyncio.to_thread(
-                    create_calendar_event,
-                    creds,
-                    job.get("event_title") or "Лекция DGIST",
-                    start_iso,
-                    end_iso,
-                    desc,
-                    False,
-                    [30],
-                    tz_name,
-                )
-                await asyncio.to_thread(
-                    schedule_telegram_reminder,
-                    telegram_user_id=uid,
-                    title=f"{job.get('event_title', 'Лекция DGIST')} ({job.get('event_venue', '')})",
-                    start_iso=start_iso,
-                    is_important=False,
-                    event_id=created.get("id"),
-                    minutes_before=30,
-                    tz_name=tz_name,
-                )
-                ev_link = created.get("htmlLink", "")
+                ev_link = (res_cal.get("event") or {}).get("htmlLink", "")
                 await event.respond(
-                    f"📅 Добавила «<b>{html.escape(job.get('event_title', ''))}</b>» в Google Календарь и поставила напоминание за 30 минут!"
+                    f"📅 Добавила «<b>{html.escape(res_cal.get('title', ''))}</b>» в Google Календарь (KST) и поставила напоминание за 30 минут!"
                     + (f"\n🔗 <a href=\"{html.escape(ev_link, quote=True)}\">Открыть событие</a>" if ev_link else ""),
                     parse_mode="html",
                     link_preview=False,
                 )
             except Exception as ex:
-                await event.respond(f"❌ Не удалось добавить в календарь: {ex}")
+                await event.respond(f"❌ Не удалось добавить в календарь: {html.escape(str(ex))}", parse_mode="html")
             return

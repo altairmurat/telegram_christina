@@ -96,6 +96,23 @@ def build_calendar_service(creds):
     """Создает Google Calendar API сервис из учетных данных."""
     return build("calendar", "v3", credentials=creds)
 
+def _normalize_reminder_overrides(raw_overrides: list[dict]) -> list[dict]:
+    """Нормализует reminder overrides для Google Calendar API: [0..40320] мин, дедуп, максимум 5."""
+    normalized: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for item in raw_overrides:
+        method = str(item.get("method") or "popup")
+        mins = max(0, min(40320, int(item.get("minutes", 15))))
+        key = (method, mins)
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append({"method": method, "minutes": mins})
+        if len(normalized) >= 5:
+            break
+    return normalized
+
+
 def create_calendar_event(
     creds,
     summary: str,
@@ -107,14 +124,19 @@ def create_calendar_event(
     tz_name: str = DEFAULT_TIMEZONE
 ) -> dict:
     """Создает событие в Google Календаре пользователя с гибкими напоминаниями."""
+    st_dt = _to_aware(start_iso, tz_name)
+    if st_dt is None:
+        raise ValueError(f"Некорректная дата/время начала: {start_iso!r}")
+
+    en_dt = _to_aware(end_iso, tz_name) if end_iso else None
+    if en_dt is None or en_dt <= st_dt:
+        # Конец не указан или <= начала — событие длительностью 1 час
+        en_dt = st_dt + timedelta(hours=1)
+
+    start_rfc = st_dt.isoformat()
+    end_rfc = en_dt.isoformat()
+
     service = build_calendar_service(creds)
-    
-    start_rfc = _ensure_rfc3339(start_iso, tz_name)
-    end_rfc = _ensure_rfc3339(end_iso, tz_name) if end_iso else ""
-    if not end_rfc:
-        # Конец не указан — событие длительностью 1 час
-        st_dt = _to_aware(start_iso, tz_name)
-        end_rfc = (st_dt + timedelta(hours=1)).isoformat() if st_dt else start_rfc
 
     priority_label = "🔥 Высокий (Очень важно)" if is_important else "Обычный"
     full_desc = (description or "").strip()
@@ -139,18 +161,22 @@ def create_calendar_event(
     }
 
     if is_important:
-        overrides = [
+        raw_overrides = [
             {"method": "popup", "minutes": 10},
             {"method": "popup", "minutes": 30},
             {"method": "popup", "minutes": 60},
             {"method": "email", "minutes": 60},
         ]
-        if reminder_minutes and 0 in reminder_minutes:
-            overrides.insert(0, {"method": "popup", "minutes": 0})
-        body["reminders"]["overrides"] = overrides
+        if reminder_minutes is not None:
+            if 0 in reminder_minutes:
+                raw_overrides.insert(0, {"method": "popup", "minutes": 0})
+            for m in reminder_minutes:
+                raw_overrides.append({"method": "popup", "minutes": m})
+        body["reminders"]["overrides"] = _normalize_reminder_overrides(raw_overrides)
     else:
         mins = reminder_minutes if reminder_minutes is not None else [15]
-        body["reminders"]["overrides"] = [{"method": "popup", "minutes": max(0, int(m))} for m in mins]
+        raw_overrides = [{"method": "popup", "minutes": m} for m in mins]
+        body["reminders"]["overrides"] = _normalize_reminder_overrides(raw_overrides)
 
     event = service.events().insert(calendarId="primary", body=body).execute()
     return event
@@ -191,6 +217,8 @@ def list_calendar_events(
         if "T" in st:
             dt_st = _to_aware(st, tz_name)
             start_local = dt_st.astimezone(local_tz).strftime("%d.%m в %H:%M") if dt_st else st
+        elif len(st) >= 10:
+            start_local = f"{st[8:10]}.{st[5:7]} (весь день)"
         else:
             start_local = st
         color = it.get("colorId", "1")

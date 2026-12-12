@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
 import requests
+from google.auth.exceptions import RefreshError
 from google.genai import types as gtypes
 from pydantic import BaseModel, Field
 from telethon import Button, events
@@ -226,35 +227,43 @@ def _create_batch_events_sync(uid: int, batch: dict) -> tuple[int, str]:
         title = f"{course}{d.get('title') or 'Deadline'}"
         is_imp = bool(d.get("is_important"))
         rem_mins = [120, 1440] if is_imp else [1440]
-        ev = create_calendar_event(
-            creds=creds,
-            summary=title,
-            start_iso=due_iso,
-            description=d.get("notes") or f"Источник: {batch.get('source', 'DGIST')}",
-            is_important=is_imp,
-            reminder_minutes=rem_mins,
-            tz_name=tz_name,
-        )
-        schedule_telegram_reminder(
-            telegram_user_id=uid,
-            title=title,
-            start_iso=due_iso,
-            is_important=is_imp,
-            event_id=ev.get("id"),
-            minutes_before=1440,
-            tz_name=tz_name,
-        )
-        if is_imp:
+        try:
+            ev = create_calendar_event(
+                creds=creds,
+                summary=title,
+                start_iso=due_iso,
+                description=d.get("notes") or f"Источник: {batch.get('source', 'DGIST')}",
+                is_important=is_imp,
+                reminder_minutes=rem_mins,
+                tz_name=tz_name,
+            )
             schedule_telegram_reminder(
                 telegram_user_id=uid,
                 title=title,
                 start_iso=due_iso,
-                is_important=True,
+                is_important=is_imp,
                 event_id=ev.get("id"),
-                minutes_before=120,
+                minutes_before=1440,
                 tz_name=tz_name,
             )
-        added += 1
+            if is_imp:
+                schedule_telegram_reminder(
+                    telegram_user_id=uid,
+                    title=title,
+                    start_iso=due_iso,
+                    is_important=True,
+                    event_id=ev.get("id"),
+                    minutes_before=120,
+                    tz_name=tz_name,
+                )
+            added += 1
+        except RefreshError:
+            raise
+        except Exception as ex:
+            err_l = str(ex).lower()
+            if any(k in err_l for k in ("disabled", "not been used", "accessnotconfigured", "invalid_grant", "insufficient", "401", "unauthorized")):
+                raise
+            print(f"[DEADLINES] skip event {title!r} ({due_iso}): {ex}")
     return added, "ok"
 
 

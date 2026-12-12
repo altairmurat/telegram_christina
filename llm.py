@@ -210,6 +210,112 @@ def _get_portal_context_for_user(user_id: int | None, target_nums: set[int] | No
     return ""
 
 
+def _load_portal_posts_for_index(uid: int) -> list[dict]:
+    cached = _portal_posts_cache.get(uid)
+    if cached:
+        return list(cached)
+    try:
+        from dgist_accounts import load_dgist_seen_ids, get_dgist_creds
+        if not get_dgist_creds(uid):
+            return []
+        seen = load_dgist_seen_ids(uid)
+        recent = list(seen.get("__recent_posts__", [])) if isinstance(seen, dict) else []
+        if recent:
+            _portal_posts_cache[uid] = recent
+            return recent
+    except Exception:
+        pass
+    return []
+
+
+def _format_compact_portal_index(user_id: int | None, text: str, reply_text: str = "") -> str:
+    """Компактный индекс свежих постов портала DGIST для роутера намерений (только при наличии триггеров)."""
+    if not user_id:
+        return ""
+    try:
+        from env import OWNER_ID
+        if int(user_id) != int(OWNER_ID):
+            return ""
+    except Exception:
+        return ""
+
+    combined = f"{text or ''} {reply_text or ''}".lower()
+    has_num_ref = bool(re.search(r"(?:#|№)\s*\d", combined))
+    trigger_kw = (
+        "пост", "ивент", "меропр", "лекц", "семинар", "ужин", "портал",
+        "запиш", "зарегистр", "заявк", "календар", "dgist", "notiwr_no",
+        "этот", "туда", "номер",
+    )
+    if not has_num_ref and not any(k in combined for k in trigger_kw):
+        return ""
+
+    posts = _load_portal_posts_for_index(int(user_id))
+    if not posts:
+        return ""
+
+    try:
+        from google_forms_auto import extract_registration_urls_from_post
+    except Exception:
+        extract_registration_urls_from_post = lambda _p: []
+
+    indexed = posts[:15]
+    lines = []
+    for idx, p in enumerate(indexed, 1):
+        urls = extract_registration_urls_from_post(p)
+        tag = "[HAS_FORM]" if urls else "[NO_FORM]"
+        lines.append(f"#{idx}: {p.get('title', 'Без названия')} | pub:{p.get('date', '')} | {tag}")
+
+    # Выделяем конкретно упомянутые номера постов (в запросе пользователя или по NOTIWR_NO в reply)
+    target_nums: set[int] = set()
+    for m in re.finditer(
+        r"(?:#|№|пост\s*|ивент\s*|мероприяти[еяю]\s*|лекци[яию]\s*|номер\s*|новост[ьи]\s*|запиш\S*\s+(?:на\s+)?)(\d{1,2})\b",
+        text or "",
+        re.I,
+    ):
+        n = int(m.group(1))
+        if 1 <= n <= len(indexed):
+            target_nums.add(n)
+    for m in re.finditer(
+        r"\b(\d{1,2})(?:-?[йяегому]+)?\s*(?:пост|ивент|мероприяти|лекци|номер|новост)",
+        text or "",
+        re.I,
+    ):
+        n = int(m.group(1))
+        if 1 <= n <= len(indexed):
+            target_nums.add(n)
+    if not target_nums:
+        for m in re.finditer(r"NOTIWR_NO=(\d+)", reply_text or "", re.I):
+            pid = m.group(1)
+            for idx, p in enumerate(indexed, 1):
+                if str(p.get("post_id") or "") == pid:
+                    target_nums.add(idx)
+
+    details_blocks = []
+    for n in sorted(target_nums)[:3]:
+        p = indexed[n - 1]
+        links_str = ", ".join(
+            f"{lk.get('label', 'link')}: {lk.get('url', '')}"
+            for lk in (p.get("links") or [])[:5]
+            if isinstance(lk, dict) and lk.get("url")
+        )
+        full_snippet = (p.get("full_text") or p.get("summary") or "")[:800]
+        blk = (
+            f"[Details for #{n}]\n"
+            f"Title: {p.get('title', '')}\n"
+            f"Pub date: {p.get('date', '')}\n"
+            f"Summary: {p.get('summary', '')}\n"
+            f"Post URL: {p.get('post_url', '')}\n"
+            + (f"Links: {links_str}\n" if links_str else "")
+            + f"Content: {full_snippet}"
+        )
+        details_blocks.append(blk)
+
+    res = "\n".join(lines)
+    if details_blocks:
+        res += "\n\n" + "\n---\n".join(details_blocks)
+    return res
+
+
 everytime_context_store: dict[int, str] = {}
 
 
@@ -287,8 +393,10 @@ class UserIntent(BaseModel):
         description=(
             "'video' ONLY if user explicitly asks to generate/create/make a video or animate a photo; "
             "'instagram' if user asks to open InstaSwipe / Instagram followers checker Mini App, check Instagram stats/radar, or manage Instagram unfollowers (e.g. 'открой инстасвайп', 'проверь инсту', 'чекер подписчиков инсты', 'покажи инста-радар'); if user asks a specific question about a username or list of unfollowers (e.g. 'взаимна ли @user в инсте?', 'назови топ невзаимных в инсте'), set intent='instagram' and instagram_action='query'; "
-            "'event_register' if user asks to register/apply for a lecture/seminar/event, fill a Google Form, or find/check lectures with free dinner (e.g. 'запиши меня на пост #24', 'подай заявку на лекцию', 'найди лекции с бесплатным ужином', 'заполни эту гугл форму https://...'); "
-            "'calendar' if user asks to add/create/schedule a plan, event, or reminder in Google Calendar OR asks to view/check upcoming plans/calendar; "
+            "'event_register' if user asks to register/sign up/apply for a DGIST post, lecture, seminar, event, or fill a registration form "
+            "(e.g. 'вот запиши на этот ивент', 'запиши на пост #5', 'запиши меня на 11 ивент', 'запиши туда', 'подай заявку на лекцию', "
+            "'найди лекции с бесплатным ужином', 'заполни эту гугл форму https://...') — UNLESS user explicitly asks to add it to calendar/reminders ('в календарь', 'напомни', 'в расписание'); "
+            "'calendar' if user explicitly asks to add/schedule an event or reminder to Google Calendar ('запиши в календарь', 'добавь в календарь пост #5', 'напомни завтра в 10', 'в расписание') OR asks to view/check upcoming plans/calendar; "
             "'expense' ONLY if user logs a personal expense they actually spent/paid (e.g. 'покушал 5500вон', 'кофе 4500', 'такси 12к', 'потратил 20 долларов на книги', 'spent 8000 won on dinner') OR asks for their spending stats/history ('сколько я потратил за неделю/месяц?', 'покажи расходы'). NEVER use 'expense' for pure currency conversion questions ('сколько 5500 вон в тенге?') or product price questions; "
             "'campus' if user asks about DGIST cafeteria menu ('что сегодня в столовой?', 'меню в столовой на завтра', 'еда в кампусе') OR DGIST shuttle/commuter bus ('когда ближайший шаттл?', 'автобус в технополис/тэгу'); "
             "'deadlines' if user asks to extract/find academic deadlines from Gmail or pasted syllabus/email text ('найди дедлайны в почте', 'вытащи дедлайны из письма'); "
@@ -358,6 +466,7 @@ class UserIntent(BaseModel):
         ),
     )
     calendar_description: str = Field(default="", description="Optional additional details for the calendar event")
+    calendar_post_ref: str = Field(default="", description="DGIST post number (e.g. '#5') or post title if user asks to add a DGIST portal post/event to Google Calendar, else ''")
     group_topic_name: str = Field(default="", description="Name or title of the group topic if mentioned (e.g. 'important announcements', 'homework', 'general')")
     group_search_query: str = Field(default="", description="Key terms or topic to search within group messages")
     recipient_name: str = Field(default="", description="Name of recipient if email")
@@ -370,16 +479,33 @@ class EmailDraft(BaseModel):
     subject: str = Field(description="Email subject line")
     body: str = Field(description="Email body text")
 
-async def parse_user_intent(text: str, user_id: int | None = None) -> UserIntent:
+async def parse_user_intent(text: str, user_id: int | None = None, reply_text: str = "") -> UserIntent:
     """Определяет намерение пользователя (video / event_register / calendar / expense / campus / email / pdf / portal / group_query / обычный чат) через структурированный вывод Gemini."""
     now_dt, tz_name, tz_offset = await asyncio.to_thread(get_user_now, user_id)
     now_str = now_dt.strftime(f"%Y-%m-%dT%H:%M:%S{tz_offset} (%A)")
     hist_txt = _recent_history_text(user_contexts[user_id], last_n=4, max_chars=1200) if user_id else ""
     hist_block = f"Recent conversation context (use to resolve references like 'это', 'про 16 и 21 ноября', 'ему'):\n{hist_txt}\n\n" if hist_txt else ""
+    reply_block = (
+        f"Replied-to message (the user is replying directly to this message):\n{reply_text[:2000]}\n\n"
+        if reply_text
+        else ""
+    )
+    portal_idx = await asyncio.to_thread(_format_compact_portal_index, user_id, text, reply_text)
+    portal_block = (
+        "Cached DGIST Portal Posts (use this to resolve '#N', 'этот ивент', 'пост #5', etc.):\n"
+        f"{portal_idx}\n"
+        "RULES FOR DGIST POSTS:\n"
+        "- If user wants to register/apply ('запиши на этот ивент', 'запиши на #5', WITHOUT saying 'в календарь'), set intent='event_register' and event_post_ref='#N' (or post keyword).\n"
+        "- NEVER invent generic calendar titles like 'Ивент №5' or guessed dates when a matching DGIST post exists in the index or replied message; when intent='calendar', use the REAL event title, real date/time in ISO, and set calendar_post_ref='#N'.\n\n"
+        if portal_idx
+        else ""
+    )
     prompt = (
         f"Current local time for this user: {now_str} (Timezone: {tz_name}, offset {tz_offset}).\n"
         f"IMPORTANT: All dates and times (calendar_start_iso, calendar_end_iso) MUST be computed in this user's local timezone ({tz_name}, offset {tz_offset}) relative to {now_str}.\n"
         f"{hist_block}"
+        f"{reply_block}"
+        f"{portal_block}"
         f"Parse this user request:\n\"{text}\""
     )
     cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=UserIntent, temperature=0.1)

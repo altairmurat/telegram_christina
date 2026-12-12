@@ -23,7 +23,9 @@ from dgist_bot_handlers import (
 )
 from event_registration import (
     register_event_handlers, handle_event_reg_conversation_step,
-    scan_and_register_dinner_events, register_from_post_ref_or_url
+    scan_and_register_dinner_events, register_from_post_ref_or_url,
+    resolve_portal_post_by_ref, analyze_post_for_dinner_sync,
+    parse_event_datetime_to_iso_sync, extract_reply_context
 )
 from everytime_bot_handlers import (
     register_everytime_handlers, handle_everytime_conversation_step,
@@ -36,7 +38,7 @@ from group_memory import (
 from google_calendar import (
     create_calendar_event, list_calendar_events, schedule_telegram_reminder,
     run_reminder_worker, delete_user_token, save_user_token,
-    load_user_creds, get_gmail_client_for
+    load_user_creds, get_gmail_client_for, _to_aware, _ensure_rfc3339
 )
 from timezone_helper import (
     set_user_timezone, get_user_now,
@@ -479,6 +481,14 @@ async def handle_video_generation(
 def _is_calendar_api_disabled_error(err_str: str) -> bool:
     return "disabled" in err_str or "not been used in project" in err_str or "accessnotconfigured" in err_str
 
+
+def _is_google_auth_error(err_str: str) -> bool:
+    return any(
+        k in err_str
+        for k in ("insufficient", "invalid_grant", "401", "unauthorized", "token has been expired", "credentials", "refresherror")
+    )
+
+
 CALENDAR_API_DISABLED_TEXT = (
     "❌ **Google Calendar API не включён в твоём Google Cloud!**\n\n"
     "Перейди по ссылке и нажми кнопку **«Включить» (Enable)**:\n"
@@ -507,15 +517,18 @@ async def show_calendar_events(event, user_id: int, creds):
             link_part = f" · <a href=\"{html.escape(ev['link'], quote=True)}\">↗</a>" if ev.get("link") else ""
             lines.append(f"{idx}. {badge}<b>{summary_safe}</b> — {html.escape(st_clean)}{link_part}")
         await status_list.edit("\n".join(lines), parse_mode="html", link_preview=False)
+    except RefreshError:
+        await asyncio.to_thread(delete_user_token, user_id)
+        await status_list.edit(f"⚠️ Нужно обновить доступ к Google Календарю: {build_auth_url(user_id)}")
     except Exception as ex:
         err_str = str(ex).lower()
         if _is_calendar_api_disabled_error(err_str):
             await status_list.edit(CALENDAR_API_DISABLED_TEXT + "После включения просто нажми /calendar снова (переподключать не нужно)!")
-        elif "insufficient" in err_str or "invalid_grant" in err_str:
+        elif _is_google_auth_error(err_str):
             await asyncio.to_thread(delete_user_token, user_id)
             await status_list.edit(f"⚠️ Нужно обновить доступ к Google Календарю: {build_auth_url(user_id)}")
         else:
-            await status_list.edit(f"❌ Ошибка получения событий: {ex}")
+            await status_list.edit(f"❌ Ошибка получения событий: <code>{html.escape(str(ex))}</code>", parse_mode="html")
 
 
 _TRIVIAL_CHAT_WORDS = {
@@ -540,7 +553,8 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
     norm_trivial = re.sub(r"[!.,?~\s]+", " ", (text or "").strip().lower()).strip()
     if not norm_trivial or norm_trivial in _TRIVIAL_CHAT_WORDS:
         return False
-    intent = await parse_user_intent(text, user_id=user_id)
+    reply_text = await extract_reply_context(event)
+    intent = await parse_user_intent(text, user_id=user_id, reply_text=reply_text)
 
     if intent.is_expense:
         if intent.expense_action == "summary":
@@ -604,13 +618,20 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
         return True
 
     if intent.is_event_register:
-        if intent.event_scan_dinner and not intent.event_form_url and not intent.event_post_ref:
+        if intent.event_scan_dinner and not intent.event_form_url and not intent.event_post_ref and not reply_text:
             await scan_and_register_dinner_events(client, event, user_id, user_states)
         else:
+            eff_post_ref = (
+                intent.event_post_ref.strip()
+                if (intent.event_post_ref and re.search(r"\d", intent.event_post_ref))
+                else (f"{intent.event_post_ref} {text}".strip() if intent.event_post_ref else text)
+            )
             await register_from_post_ref_or_url(
                 client, event, user_id, user_states,
-                post_ref=intent.event_post_ref or text,
+                post_ref=eff_post_ref,
                 form_url=intent.event_form_url,
+                reply_text=reply_text,
+                auto_submit=True,
             )
         return True
 
@@ -703,9 +724,55 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
             return True
 
         # calendar_action == "create"
-        summary = intent.calendar_summary or "Новая задача"
-        start_iso = intent.calendar_start_iso
+        summary = (intent.calendar_summary or "Новая задача").strip()
+        start_iso = (intent.calendar_start_iso or "").strip()
+        cal_end_iso = (intent.calendar_end_iso or "").strip()
+        cal_desc = (intent.calendar_description or "").strip()
         now_dt, tz_name, offset_str = await asyncio.to_thread(get_user_now, user_id)
+        cal_tz = tz_name
+
+        # Если календарное событие ссылается на пост/ивент портала DGIST (#N или реплай на журнал) — подтягиваем реальные данные
+        dgist_cal_ref = (intent.calendar_post_ref or "").strip()
+        looks_dgist_ref = bool(
+            dgist_cal_ref
+            or re.search(r"(?:ивент|пост|меропр|новост|лекц)\s*[#№]?\s*\d{1,2}\b|[#№]\s*\d{1,2}\b", f"{summary} {text}", re.I)
+            or (reply_text and "NOTIWR_NO=" in reply_text)
+        )
+        if is_owner(user_id) and looks_dgist_ref:
+            dg_post, _ = await asyncio.to_thread(
+                resolve_portal_post_by_ref, user_id, dgist_cal_ref or text, reply_text
+            )
+            if dg_post:
+                dg_info = await asyncio.to_thread(analyze_post_for_dinner_sync, dg_post)
+                real_title = (dg_info.get("event_title") or dg_post.get("title") or "").strip()
+                sum_low = summary.lower()
+                is_generic_sum = (
+                    len(summary) < 6
+                    or any(w in sum_low for w in ("ивент", "пост", "новая задача", "мероприятие", "event", "#"))
+                    or "№" in sum_low
+                )
+                if real_title and is_generic_sum:
+                    summary = real_title
+                dt_source = (dg_info.get("event_datetime") or "").strip()
+                if not dt_source and not start_iso:
+                    dt_source = (dg_post.get("date") or "").strip()
+                if dt_source:
+                    now_str = now_dt.strftime(f"%Y-%m-%dT%H:%M:%S{offset_str} (%A)")
+                    dg_start, dg_end = await asyncio.to_thread(
+                        parse_event_datetime_to_iso_sync, dt_source, now_str
+                    )
+                    if dg_start:
+                        cal_tz = "Asia/Seoul"
+                        start_iso = _ensure_rfc3339(dg_start, cal_tz)
+                        cal_end_iso = _ensure_rfc3339(dg_end, cal_tz) if dg_end else ""
+                extra_parts = []
+                if dg_info.get("event_venue") and dg_info["event_venue"] not in cal_desc:
+                    extra_parts.append(f"Место: {dg_info['event_venue']}")
+                if dg_post.get("post_url") and dg_post["post_url"] not in cal_desc:
+                    extra_parts.append(f"Пост: {dg_post['post_url']}")
+                if extra_parts:
+                    cal_desc = (cal_desc + "\n" if cal_desc else "") + "\n".join(extra_parts)
+
         if not start_iso:
             start_iso = (now_dt + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:00:00")
 
@@ -723,6 +790,14 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
             mins_before = 30 if intent.is_important else 15
             cal_rem_list = intent.reminder_minutes or [mins_before]
 
+        st_aware = _to_aware(start_iso, cal_tz)
+        if st_aware:
+            time_display = st_aware.strftime("%d.%m.%Y в %H:%M")
+            hh_mm = st_aware.strftime("%H:%M")
+        else:
+            time_display = start_iso
+            hh_mm = start_iso[11:16] if len(start_iso) >= 16 else start_iso
+
         status_msg = await event.reply("📅 Записываю событие в Google Календарь...")
         try:
             created_event = await asyncio.to_thread(
@@ -730,11 +805,11 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
                 creds,
                 summary,
                 start_iso,
-                intent.calendar_end_iso,
-                intent.calendar_description,
+                cal_end_iso,
+                cal_desc,
                 intent.is_important,
                 cal_rem_list,
-                tz_name
+                cal_tz
             )
             event_link = created_event.get("htmlLink", "")
 
@@ -747,7 +822,7 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
                 is_important=intent.is_important,
                 event_id=created_event.get("id"),
                 minutes_before=mins_before,
-                tz_name=tz_name
+                tz_name=cal_tz
             )
 
             if mins_before == 0:
@@ -766,6 +841,9 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
             if event_link:
                 btns.append([Button.url("📅 Открыть в Календаре", event_link)])
             await status_msg.edit(resp_text, parse_mode="html", buttons=btns if btns else None, link_preview=False)
+        except RefreshError:
+            await asyncio.to_thread(delete_user_token, user_id)
+            await status_msg.edit(f"⚠️ Нужно обновить доступ к Google Календарю: {build_auth_url(user_id)}")
         except Exception as ex:
             err_str = str(ex).lower()
             if _is_calendar_api_disabled_error(err_str):
@@ -773,11 +851,11 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
                     CALENDAR_API_DISABLED_TEXT
                     + "После включения просто напиши мне свои планы ещё раз (аккаунт заново подключать не нужно)!"
                 )
-            elif "insufficient" in err_str or "invalid_grant" in err_str:
+            elif _is_google_auth_error(err_str):
                 await asyncio.to_thread(delete_user_token, user_id)
                 await status_msg.edit(f"⚠️ Нужно обновить доступ к Google Календарю: {build_auth_url(user_id)}")
             else:
-                await status_msg.edit(f"❌ Ошибка добавления в календарь: {ex}")
+                await status_msg.edit(f"❌ Ошибка добавления в календарь: <code>{html.escape(str(ex))}</code>", parse_mode="html")
         return True
 
     if not intent.is_email: return False

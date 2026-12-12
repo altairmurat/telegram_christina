@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """DGIST Bulletin Board Monitor — конденсированная и надежная версия."""
-import os, re, json, time, requests
+import os, re, json, time, urllib.parse, requests
 from bs4 import BeautifulSoup
 from datetime import datetime, timezone
 from dotenv import load_dotenv
@@ -197,12 +197,53 @@ def fetch_detail(session: requests.Session, menu_key: str, board_id: str, post_i
                 links.append({"label": "Ссылка", "url": u})
 
     attachments = []
-    for a in soup.select("div.bbs_single_file a[onclick], div.bbs_file a[onclick]"):
-        m = re.search(r"fnDownloadFile\(\s*['\"]?([^'\",)]+)['\"]?\s*,\s*['\"]?([^'\",)]+)['\"]?\s*\)", a.get("onclick", ""))
-        if m: attachments.append({"conn_no": m.group(1), "seq_no": m.group(2), "label": a.get_text(strip=True)})
+    seen_att = set()
+    for el in soup.select("[onclick]"):
+        oc = el.get("onclick", "") or ""
+        m = re.search(
+            r"fnDownloadFile\(\s*['\"]?([^'\",)]+)['\"]?\s*,\s*['\"]?([^'\",)]+)['\"]?\s*\)",
+            oc,
+        )
+        fn_name = ""
+        if not m:
+            m = re.search(
+                r"fnViewFileCheck\(\s*['\"]?([^'\",)]+)['\"]?\s*,\s*['\"]?([^'\",)]+)['\"]?(?:\s*,\s*['\"]([^'\"]*)['\"])?\s*\)",
+                oc,
+            )
+            if m and m.group(3):
+                fn_name = m.group(3).strip()
+        if m:
+            key = (m.group(1).strip(), m.group(2).strip())
+            if key in seen_att:
+                continue
+            seen_att.add(key)
+            lbl = fn_name or el.get_text(" ", strip=True) or (el.get("title") or "").strip() or (el.get("value") or "").strip() or "attachment"
+            attachments.append({"conn_no": key[0], "seq_no": key[1], "label": lbl[:160]})
 
     post_url = f"{url}?language={LANGUAGE}&NOTIWR_NO={post_id}&currentPage=1&BOARD_ID={board_id}&SITE_KEY={SITE_KEY}&MENU_KEY={menu_key}"
-    return {"text": text, "links": links, "post_url": post_url, "attachments": attachments}
+
+    images = []
+    seen_imgs = set()
+    for node in (eng, kor, body):
+        if not node:
+            continue
+        for img in node.find_all("img", src=True):
+            src = (img.get("src") or "").strip()
+            if not src or src.lower().startswith("data:"):
+                continue
+            full_src = urllib.parse.urljoin(post_url, src)
+            low_src = full_src.lower()
+            if any(skip in low_src for skip in ("/icon", "btn_", "bullet", "blank.", "spacer")):
+                continue
+            if full_src not in seen_imgs:
+                seen_imgs.add(full_src)
+                images.append(full_src)
+            if len(images) >= 5:
+                break
+        if len(images) >= 5:
+            break
+
+    return {"text": text, "links": links, "post_url": post_url, "attachments": attachments, "images": images}
 
 def summarize_with_gemini(title: str, text: str, category: str, links: list[dict] | None = None) -> dict:
     preview = (" ".join((text or "").split()))[:300] or "Описание объявления недоступно."
@@ -317,6 +358,7 @@ def run_once(
                             "links": detail["links"],
                             "post_url": detail["post_url"],
                             "attachments": detail["attachments"],
+                            "images": detail.get("images", []),
                         })
                     except Exception:
                         pass
@@ -364,6 +406,7 @@ def run_once(
                 "links": detail["links"],
                 "post_url": detail["post_url"],
                 "attachments": detail["attachments"],
+                "images": detail.get("images", []),
             }
             append_log(entry, log_file)
             if pid not in seen.get(menu_key, []):
