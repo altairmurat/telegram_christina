@@ -18,3 +18,4 @@ soundfile
 python-multipart
 pydantic>=2
 tzdata
+redis>=5.0.0
