@@ -2,6 +2,7 @@ import ast
 import base64
 import os
 import re
+import time
 from typing import Literal
 import requests
 from pydantic import BaseModel, Field
@@ -213,31 +214,138 @@ def _build_codebase_prompt(files: dict[str, str]) -> str:
     return "\n\n".join(blocks)
 
 
-def _call_gemini_coder(system_instruction: str, prompt: str) -> SelfImprovementPlan:
+# Бюджет контекста: весь репозиторий (~300k+ токенов) не влезает в поминутную квоту
+# бесплатного тарифа Gemini (429 RESOURCE_EXHAUSTED), поэтому отправляем только релевантные файлы.
+MAX_CONTEXT_CHARS = int(os.getenv("AGY_MAX_CONTEXT_CHARS", "260000") or "260000")  # ≈ 70-80k токенов
+MAX_SELECTED_FILES = 12
+ALWAYS_INCLUDE = ("models.py", "env.py", "database.py", "requirements.txt")
+
+
+class FileSelection(BaseModel):
+    files: list[str] = Field(
+        description="Relative paths of the repository files that must be read or modified to complete the task, most important first."
+    )
+
+
+def _models_to_try() -> list[str]:
+    models: list[str] = []
+    for m in (
+        os.getenv("AGY_MODEL"),
+        "gemini-3.8-flash",
+        os.getenv("GEMINI_MODEL"),
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
+    ):
+        m = (m or "").strip()
+        if m and m not in models:
+            models.append(m)
+    return models
+
+
+def _short_err(e: Exception) -> str:
+    s = str(e)
+    for code in ("429", "503", "404", "400", "500"):
+        if s.startswith(code):
+            if code == "429":
+                return "429 — превышена квота Gemini (слишком большой запрос или лимит тарифа)"
+            if code == "503":
+                return "503 — модель перегружена"
+            if code == "404":
+                return "404 — модель недоступна для этого ключа"
+    return s[:200]
+
+
+def _call_gemini_structured(system_instruction: str, prompt: str, schema):
+    """Пробует модели по очереди; при 503/429 делает одну повторную попытку с паузой. Возвращает объект схемы."""
     client = genai.Client(api_key=GEMINI_API_KEY)
-    env_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    models_to_try = []
-    for m in ("gemini-3.8-flash", env_model, "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"):
-        if m and m not in models_to_try:
-            models_to_try.append(m)
-    last_err = None
-    for model_name in models_to_try:
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    response_mime_type="application/json",
-                    response_schema=SelfImprovementPlan,
-                    temperature=0.1,
-                ),
-            )
-            return SelfImprovementPlan.model_validate_json(resp.text)
-        except Exception as e:
-            last_err = e
-            print(f"[AGY] Модель {model_name} вернула ошибку: {e}, пробую fallback...")
-    raise RuntimeError(f"Не удалось сгенерировать изменения кода через Gemini: {last_err}")
+    errors: list[str] = []
+    for model_name in _models_to_try():
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        response_mime_type="application/json",
+                        response_schema=schema,
+                        temperature=0.1,
+                    ),
+                )
+                if not resp.text:
+                    raise RuntimeError("пустой ответ модели (возможно, обрезан по лимиту вывода)")
+                return schema.model_validate_json(resp.text)
+            except Exception as e:
+                msg = str(e)
+                print(f"[AGY] Модель {model_name} (попытка {attempt + 1}) вернула ошибку: {msg[:500]}")
+                if attempt == 0 and (msg.startswith("503") or msg.startswith("429")):
+                    time.sleep(8)
+                    continue
+                errors.append(f"• {model_name}: {_short_err(e)}")
+                break
+    raise RuntimeError("Не удалось сгенерировать изменения кода через Gemini:\n" + "\n".join(errors))
+
+
+def _call_gemini_coder(system_instruction: str, prompt: str) -> SelfImprovementPlan:
+    return _call_gemini_structured(system_instruction, prompt, SelfImprovementPlan)
+
+
+def _build_repo_index(files: dict[str, str]) -> str:
+    """Краткое оглавление репозитория: путь, размер и имена верхнеуровневых функций/классов."""
+    lines = []
+    for path in sorted(files):
+        content = files[path]
+        names: list[str] = []
+        if path.endswith(".py"):
+            try:
+                tree = ast.parse(content)
+                names = [
+                    n.name for n in tree.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                ]
+            except SyntaxError:
+                pass
+        extra = f" — {', '.join(names[:40])}" if names else ""
+        lines.append(f"{path} ({len(content.splitlines())} строк){extra}")
+    return "\n".join(lines)
+
+
+def _select_relevant_files(user_instruction: str, files: dict[str, str]) -> dict[str, str]:
+    """Отбирает файлы для контекста так, чтобы запрос уложился в MAX_CONTEXT_CHARS."""
+    total = sum(len(c) for c in files.values())
+    if total <= MAX_CONTEXT_CHARS:
+        return files
+
+    chosen: list[str] = []
+    try:
+        selection = _call_gemini_structured(
+            "Ты помогаешь ИИ-разработчику выбрать файлы репозитория Telegram-бота, нужные для задачи.",
+            (
+                f"ЗАДАЧА:\n{user_instruction}\n\n"
+                f"ОГЛАВЛЕНИЕ РЕПОЗИТОРИЯ:\n{_build_repo_index(files)}\n\n"
+                f"Выбери не больше {MAX_SELECTED_FILES} файлов, которые нужно прочитать или изменить. "
+                "Новые файлы, которых ещё нет, не указывай."
+            ),
+            FileSelection,
+        )
+        chosen = [p.strip().lstrip("./") for p in selection.files]
+    except Exception as e:
+        print(f"[AGY] Не удалось отобрать файлы через Gemini, использую эвристику: {e}")
+
+    # Эвристика на случай сбоя отбора: файлы, упомянутые в задаче, + main.py
+    if not chosen:
+        low = user_instruction.lower()
+        chosen = [p for p in files if p.lower() in low or p.rsplit(".", 1)[0].lower() in low]
+        chosen.append("main.py")
+
+    selected: dict[str, str] = {}
+    budget = MAX_CONTEXT_CHARS
+    for path in [*chosen[:MAX_SELECTED_FILES], *ALWAYS_INCLUDE]:
+        if path in files and path not in selected and len(files[path]) <= budget:
+            selected[path] = files[path]
+            budget -= len(files[path])
+    return selected or {"main.py": files.get("main.py", "")}
 
 
 def push_commit_to_github(
@@ -416,10 +524,13 @@ def execute_self_improvement_sync(user_instruction: str) -> dict:
         "4. Проверяй все импорты и отступы Python."
     )
 
-    codebase_str = _build_codebase_prompt(repo_files)
+    context_files = _select_relevant_files(user_instruction, repo_files)
+    print(f"[AGY] В контекст отобрано файлов: {len(context_files)} из {len(repo_files)}: {', '.join(context_files)}")
+    codebase_str = _build_codebase_prompt(context_files)
     user_prompt = (
         f"ЗАДАЧА ОТ ВЛАДЕЛЬЦА БОТА:\n{user_instruction}\n\n"
-        f"ТЕКУЩИЙ КОД ПРОЕКТА В GITHUB ({repo}@{branch}):\n{codebase_str}"
+        f"ОГЛАВЛЕНИЕ ВСЕГО РЕПОЗИТОРИЯ (для ориентира):\n{_build_repo_index(repo_files)}\n\n"
+        f"ПОЛНЫЙ КОД РЕЛЕВАНТНЫХ ФАЙЛОВ ({repo}@{branch}). Патчи можно делать только в этих файлах (или создавать новые):\n{codebase_str}"
     )
 
     plan = _call_gemini_coder(system_instruction, user_prompt)
