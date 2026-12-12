@@ -238,3 +238,98 @@ class UserFeaturePref(Base):
     updated_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class CouncilConfig(Base):
+    """Настройки пайплайна Antigravity <-> Claude Code для владельца."""
+    __tablename__ = "council_configs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id = Column(BigInteger, unique=True, index=True)
+    threshold = Column(Float, default=0.85)
+    max_turns = Column(Integer, default=8)
+    starting_model_idx = Column(Integer, default=0)  # 0 = antigravity, 1 = claude
+    exec_mode = Column(String, default="auto")       # auto | local | cloud
+    custom_workspace = Column(Text, nullable=True)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class CouncilSession(Base):
+    """Сессия взаимной проверки и реализации задачи между Antigravity (MODEL=0) и Claude (MODEL=1)."""
+    __tablename__ = "council_sessions"
+
+    id = Column(String, primary_key=True)
+    short_id = Column(String, index=True)
+    telegram_user_id = Column(BigInteger, index=True)
+    telegram_chat_id = Column(BigInteger, index=True, nullable=True)
+    goal_prompt = Column(Text, nullable=False)
+    status = Column(String, default="queued", index=True)  # queued | debating | synthesizing | implementing | completed | cancelled | failed
+    exec_target = Column(String, default="auto")           # auto | local | cloud
+    exec_owner = Column(String, nullable=True)             # local:<host> | cloud:render
+    session_start = Column(Integer, default=0)
+    current_model_idx = Column(Integer, default=0)
+    satisfaction_antigravity = Column(Float, nullable=True)
+    satisfaction_claude = Column(Float, nullable=True)
+    avg_satisfaction = Column(Float, nullable=True)
+    threshold = Column(Float, default=0.85)
+    max_turns = Column(Integer, default=8)
+    steering_notes_json = Column(Text, default="[]")
+    force_implement = Column(Boolean, default=False)
+    cancel_requested = Column(Boolean, default=False)
+    final_task_json = Column(Text, nullable=True)
+    implementation_json = Column(Text, nullable=True)
+    artifact_zip_b64 = Column(Text, nullable=True)
+    target_workspace = Column(Text, nullable=True)
+    last_telegram_msg_id = Column(BigInteger, nullable=True)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+
+
+class CouncilTurn(Base):
+    """Отдельный раунд дебатов / синтеза <final task> / финальной реализации."""
+    __tablename__ = "council_turns"
+
+    id = Column(String, primary_key=True)
+    session_id = Column(String, index=True, nullable=False)
+    turn_number = Column(Integer, nullable=False)
+    agent_name = Column(String, nullable=False)      # antigravity | claude
+    backend_label = Column(String, nullable=True)    # claude-cli | agy-sdk | gemini-cloud | anthropic-api | openai-cloud
+    phase = Column(String, nullable=False)           # initial_proposal | peer_review | final_task | implementation
+    specialist_role = Column(String, nullable=True)
+    tldr_summary = Column(Text, nullable=True)
+    what_do_i_think = Column(Text, nullable=False)
+    controversies_json = Column(Text, default="[]")
+    task_to_peer = Column(Text, nullable=True)
+    criteria_scores_json = Column(Text, default="[]")
+    normalized_satisfaction = Column(Float, nullable=True)
+    telegram_message_id = Column(BigInteger, nullable=True)
+    duration_seconds = Column(Float, nullable=True)
+    raw_output_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class CouncilMemory(Base):
+    """Долговременная память предпочтений и стека пользователя из сессий Antigravity <-> Claude."""
+    __tablename__ = "council_memories"
+
+    id = Column(String, primary_key=True)
+    telegram_user_id = Column(BigInteger, index=True)
+    category = Column(String, default="preference")
+    memory_fact = Column(Text, nullable=False)
+    source_session_id = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+
+
+class CouncilWorkerHeartbeat(Base):
+    """Heartbeat локального ПК-воркера с Claude Code Pro CLI и Google Antigravity SDK."""
+    __tablename__ = "council_worker_heartbeats"
+
+    worker_id = Column(String, primary_key=True)
+    hostname = Column(String, nullable=True)
+    claude_ready = Column(Boolean, default=False)
+    claude_path = Column(Text, nullable=True)
+    agy_ready = Column(Boolean, default=False)
+    agy_backend = Column(String, nullable=True)
+    default_workspace = Column(Text, nullable=True)
+    last_heartbeat = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+
+

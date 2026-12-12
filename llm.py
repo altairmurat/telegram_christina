@@ -392,6 +392,7 @@ class UserIntent(BaseModel):
         default="chat",
         description=(
             "'video' ONLY if user explicitly asks to generate/create/make a video or animate a photo; "
+            "'ai_council' if user asks Christina to pass/delegate a task to Antigravity AND Claude (or start/check/steer/stop a debate/council between Antigravity and Claude Code, e.g. 'дай задачу антигравити и клоду: ...', 'пусть клод и антигравити обсудят и сделают ...', 'передай клоду с антигравити ...', 'открой совет ии', 'останови спор клода и антигравити'); "
             "'instagram' if user asks to open InstaSwipe / Instagram followers checker Mini App, check Instagram stats/radar, or manage Instagram unfollowers (e.g. 'открой инстасвайп', 'проверь инсту', 'чекер подписчиков инсты', 'покажи инста-радар'); if user asks a specific question about a username or list of unfollowers (e.g. 'взаимна ли @user в инсте?', 'назови топ невзаимных в инсте'), set intent='instagram' and instagram_action='query'; "
             "'event_register' if user asks to register/sign up/apply for a DGIST post, lecture, seminar, event, or fill a registration form "
             "(e.g. 'вот запиши на этот ивент', 'запиши на пост #5', 'запиши меня на 11 ивент', 'запиши туда', 'подай заявку на лекцию', "
@@ -415,6 +416,15 @@ class UserIntent(BaseModel):
     )
     is_video: bool = Field(default=False, description="True if intent == 'video' or user asks to generate/make a video or animate an image")
     video_prompt_en: str = Field(default="", description="Detailed visual prompt in English for generating the video (translate user's video idea into vivid English visual description)")
+    is_ai_council: bool = Field(default=False, description="True if intent == 'ai_council'")
+    council_action: str = Field(
+        default="start",
+        description="'start' to launch a new task between Antigravity and Claude, 'status' to open AI Council hub/Mini App without a task, 'steer' to inject extra instructions into an ongoing debate, 'force' to jump straight to final implementation, 'stop' to cancel active debate",
+    )
+    council_goal: str = Field(
+        default="",
+        description="Clean extracted task description or steering note to pass to Antigravity and Claude (strip framing like 'дай задачу антигравити и клоду:', keep full task details in user's original language)",
+    )
     is_instagram: bool = Field(default=False, description="True if intent == 'instagram'")
     instagram_action: str = Field(default="hub", description="'hub' to open InstaSwipe Mini App & radar card, 'query' if user asks a specific analytical question about their Instagram followers/unfollowers/@username")
     is_event_register: bool = Field(default=False, description="True if intent == 'event_register'")
@@ -513,6 +523,7 @@ async def parse_user_intent(text: str, user_id: int | None = None, reply_text: s
     try:
         data = UserIntent.model_validate_json(res.text or "{}")
         if data.intent == "video": data.is_video = True
+        elif data.intent == "ai_council": data.is_ai_council = True
         elif data.intent == "instagram": data.is_instagram = True
         elif data.intent == "event_register": data.is_event_register = True
         elif data.intent == "expense": data.is_expense = True

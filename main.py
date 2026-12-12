@@ -78,10 +78,16 @@ from briefing_and_digest import (
     register_briefing_and_digest_handlers, build_morning_briefing_html,
     run_group_digest
 )
+from aicommunity_handlers import (
+    aicommunity_router, register_aicommunity_handlers,
+    handle_aicommunity_conversation_step, handle_council_natural_intent,
+    try_handle_reply_to_council_message
+)
 
 os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
 app = FastAPI()
 app.include_router(instaswipe_router)
+app.include_router(aicommunity_router)
 client = TelegramClient('session_bot_korean', API_ID, API_HASH)
 
 user_states, draft_cache, text_cache, pkce_store, video_job_cache = {}, {}, {}, {}, {}
@@ -550,6 +556,8 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
     if m_arxiv:
         await handle_arxiv_url(client, event, user_id, m_arxiv.group(0))
         return True
+    if await try_handle_reply_to_council_message(event, user_id, text):
+        return True
     norm_trivial = re.sub(r"[!.,?~\s]+", " ", (text or "").strip().lower()).strip()
     if not norm_trivial or norm_trivial in _TRIVIAL_CHAT_WORDS:
         return False
@@ -613,6 +621,16 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
     if intent.is_group_digest:
         await run_group_digest(client, event, hours=int(intent.digest_hours or 24), topic_name=intent.group_topic_name or "")
         return True
+    if intent.is_ai_council:
+        await handle_council_natural_intent(
+            event,
+            user_id,
+            intent.council_action or "start",
+            intent.council_goal or "",
+            text,
+        )
+        return True
+
     if intent.is_instagram and intent.instagram_action != "query":
         await send_instaswipe_hub(client, event, user_id, user_states)
         return True
@@ -1078,6 +1096,7 @@ async def startup_event():
     register_academic_handlers(client, user_states)
     register_docs_guard_handlers(client, user_states)
     register_briefing_and_digest_handlers(client, user_states)
+    register_aicommunity_handlers(client, user_states)
     await client.start(bot_token=BOT_TOKEN)
     global BOT_USERNAME
     try:
@@ -1103,6 +1122,7 @@ async def startup_event():
                 types.BotCommand("dinner", "Лекции с бесплатным ужином"),
                 types.BotCommand("everytime", "Лента DGIST Everytime"),
                 types.BotCommand("insta", "InstaSwipe Mini App (Instagram)"),
+                types.BotCommand("council", "Совет ИИ: Antigravity ↔ Claude"),
                 types.BotCommand("calendar", "Ближайшие планы в календаре"),
                 types.BotCommand("clear", "Очистить контекст диалога"),
             ]
@@ -1215,7 +1235,7 @@ def build_help_html(owner: bool, expanded: bool = False) -> tuple[str, list]:
             "• 💬 <b>Чат, фото и PDF:</b> ответы, голос, PDF, /clear, /cancel",
         ]
         if owner:
-            lines.append("• 🛠 <b>Владелец:</b> /checkportal, /sendShak, /antigravity, /addAdminShak")
+            lines.append("• 🛠 <b>Владелец:</b> /council (Antigravity ↔ Claude), /checkportal, /antigravity, /sendShak")
         lines.append("\n<i>Нажми кнопку ниже для полного списка команд.</i>")
         return "\n".join(lines), [[Button.inline("📖 Все команды и примеры", data=b"help:more")]]
 
@@ -1243,6 +1263,7 @@ def build_help_html(owner: bool, expanded: bool = False) -> tuple[str, list]:
         lines.extend([
             "",
             "<b>Только для владельца:</b>",
+            "• /council [задача], /steer, /force, /council_stop, /council_ws — совет Antigravity ↔ Claude",
             "• /checkportal, /connectmyportal, /disconnectportal",
             "• /sendShak, /antigravity, /addAdminShak, /delAdminShak",
         ])
@@ -1714,6 +1735,7 @@ async def necessary_task_handler(event):
     if await handle_expense_conversation_step(event, uid, state, user_states): return
     if await handle_academic_conversation_step(event, uid, state, user_states): return
     if await handle_docs_guard_conversation_step(event, uid, state, user_states): return
+    if await handle_aicommunity_conversation_step(client, event, uid, state, user_states): return
 
     if state == "antigravity_mode" and is_owner(uid):
         if event.message.voice:
