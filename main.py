@@ -11,6 +11,11 @@ from telethon import TelegramClient, events, Button, types, functions
 from env import API_ID, API_HASH, BOT_TOKEN, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, REDIRECT_URI, WEBAPP_URL
 from database import SessionLocal, engine
 import models
+from long_term_memory import (
+    get_or_create_user_uuid, get_user_current_epoch,
+    advance_user_epoch_transactional, fetch_user_audited_facts,
+    RedisCacheAsideLayer, MockOrRealChromaClient, OutboxWorker, CircuitBreaker
+)
 from llm import (
     ask_gemini, transcribe_voice, process_telegram_images, process_pdf_document,
     parse_user_intent, generate_email_text, generate_pdf_from_prompt,
@@ -92,6 +97,21 @@ client = TelegramClient('session_bot_korean', API_ID, API_HASH)
 
 user_states, draft_cache, text_cache, pkce_store, video_job_cache = {}, {}, {}, {}, {}
 BOT_USERNAME = ""  # заполняется в startup_event после client.start()
+
+# Подсистема памяти, версионированного кэширования и Outbox воркера
+_redis_cache_aside = RedisCacheAsideLayer()
+_chroma_client = MockOrRealChromaClient()
+_outbox_circuit_breaker = CircuitBreaker(failure_threshold=3, recovery_timeout_sec=10.0)
+_outbox_worker = OutboxWorker(SessionLocal, _chroma_client, _redis_cache_aside, _outbox_circuit_breaker)
+
+async def _run_outbox_background_loop():
+    """Фоновый воркер обработки transactional outbox с поддержкой Circuit Breaker."""
+    while True:
+        try:
+            await _outbox_worker.process_single_batch(batch_size=10)
+        except Exception as ex:
+            print(f"[OutboxWorker] Error: {ex}")
+        await asyncio.sleep(3)
 pending_photos, pending_captions, photo_tasks = defaultdict(list), {}, {}
 pending_pdfs: dict[int, dict] = {}
 
@@ -1105,6 +1125,7 @@ async def startup_event():
     except Exception as e:
         print(f"get_me error: {e}")
     spawn_background(run_reminder_worker(client))
+    spawn_background(_run_outbox_background_loop())
     try:
         await client(functions.bots.SetBotCommandsRequest(
             scope=types.BotCommandScopeDefault(),
@@ -1124,6 +1145,8 @@ async def startup_event():
                 types.BotCommand("insta", "InstaSwipe Mini App (Instagram)"),
                 types.BotCommand("council", "Совет ИИ: Antigravity ↔ Claude"),
                 types.BotCommand("calendar", "Ближайшие планы в календаре"),
+                types.BotCommand("audit_context", "Аудит контекста и проверенных фактов"),
+                types.BotCommand("forget_me", "Сбросить контекст и инкрементировать эпоху"),
                 types.BotCommand("clear", "Очистить контекст диалога"),
             ]
         ))
@@ -1281,6 +1304,66 @@ async def help_msg(e):
     remember_group_topic(e)
     txt, btns = build_help_html(is_owner(e.sender_id), expanded=False)
     await e.reply(txt, parse_mode="html", buttons=btns, link_preview=False)
+
+@client.on(events.NewMessage(pattern=r'(?i)^/(forget_me|reset_context|forgetme)(@\w+)?(\s|$)'))
+async def forget_me_cmd(e):
+    """Инкрементирует current_epoch для пользователя в транзакции и пишет PURGE_EPOCH в outbox."""
+    uid = e.sender_id
+    user_uuid = get_or_create_user_uuid(uid)
+    
+    old_ep, new_ep = await asyncio.to_thread(advance_user_epoch_transactional, SessionLocal, user_uuid)
+    
+    # Инвалидируем Redis версионированный кэш для старой эпохи
+    await _redis_cache_aside.publish_invalidation(user_id=str(user_uuid), epoch=old_ep)
+    clear_user_context(uid)
+    user_states.pop(uid, None)
+    _cleanup_user_temp_state(uid)
+    
+    await e.reply(
+        f"🛡 <b>Память и контекст сброшены!</b>\n\n"
+        f"• Старая эпоха: <code>{old_ep}</code>\n"
+        f"• Новая эпоха: <b>{new_ep}</b>\n"
+        f"• В Outbox отправлено событие: <code>PURGE_EPOCH</code>\n"
+        f"• Кэш <code>user:{str(user_uuid)[:8]}...:epoch:{old_ep}:context</code> инвалидирован.\n\n"
+        f"Я забыла все прошлые факты и начала диалог с чистого листа!",
+        parse_mode="html"
+    )
+
+@client.on(events.NewMessage(pattern=r'(?i)^/(my_context|audit_context|context)(@\w+)?(\s|$)'))
+async def my_context_cmd(e):
+    """Возвращает из БД только факты текущей эпохи с confidence_score >= 0.85, отсекая сарказм и шум."""
+    uid = e.sender_id
+    user_uuid = get_or_create_user_uuid(uid)
+    
+    with SessionLocal() as s:
+        cur_epoch = get_user_current_epoch(s, user_uuid)
+        
+    async def _loader(uid_str: str, epoch_num: int):
+        return await asyncio.to_thread(fetch_user_audited_facts, SessionLocal, uuid.UUID(uid_str), epoch_num, 0.85)
+        
+    facts = await _redis_cache_aside.get_active_facts(str(user_uuid), _loader, epoch=cur_epoch)
+    
+    if not facts:
+        await e.reply(
+            f"🔍 <b>Аудит контекста (Эпоха {cur_epoch}):</b>\n\n"
+            f"Надежных долговременных фактов о тебе в текущей эпохе пока нет.\n"
+            f"<i>Шум, сарказм и предположения с уверенностью ниже 0.85 отсекаются автоматически.</i>",
+            parse_mode="html"
+        )
+        return
+        
+    lines = [
+        f"🧠 <b>Активный проверенный контекст (Эпоха {cur_epoch}):</b>",
+        f"<i>Ключ кэша: user:{str(user_uuid)[:8]}:epoch:{cur_epoch}:context</i>\n"
+    ]
+    for idx, f in enumerate(facts, 1):
+        score_pct = int(f.get("confidence_score", 1.0) * 100)
+        ent = html.escape(str(f.get("entity_id", "fact")))
+        cnt = html.escape(str(f.get("content", "")))
+        lines.append(f"{idx}. <b>[{ent}]</b> ({score_pct}% уверенности)\n   {cnt}")
+        
+    lines.append("\n💡 Для полного сброса контекста и смены эпохи напиши /forget_me.")
+    await e.reply("\n".join(lines), parse_mode="html")
 
 @client.on(events.NewMessage(pattern=r'^/(clear|reset)(@\w+)?(\s|$)'))
 async def clear_context_cmd(e):

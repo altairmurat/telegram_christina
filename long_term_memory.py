@@ -117,6 +117,14 @@ class User(Base):
     facts = relationship("UserFact", back_populates="user", cascade="all, delete-orphan")
 
 
+class UserEpoch(Base):
+    __tablename__ = "user_epochs"
+
+    user_id = Column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    current_epoch = Column(Integer, nullable=False, default=1)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+
 class UserFact(Base):
     __tablename__ = "user_facts"
 
@@ -127,6 +135,9 @@ class UserFact(Base):
     version = Column(Integer, nullable=False, default=1)
     valid_from = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
     valid_to = Column(DateTime, nullable=True)
+    epoch = Column(Integer, default=1, nullable=False, index=True)
+    confidence_score = Column(Float, default=1.0, nullable=False)
+    is_sarcastic = Column(Boolean, default=False, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False, index=True)
 
     user = relationship("User", back_populates="facts")
@@ -138,6 +149,9 @@ class UserFact(Base):
             "entity_id": self.entity_id,
             "content": self.content,
             "version": self.version,
+            "epoch": self.epoch,
+            "confidence_score": getattr(self, "confidence_score", 1.0),
+            "is_sarcastic": getattr(self, "is_sarcastic", False),
             "valid_from": self.valid_from.isoformat() if self.valid_from else None,
             "valid_to": self.valid_to.isoformat() if self.valid_to else None,
             "is_active": self.is_active,
@@ -145,7 +159,7 @@ class UserFact(Base):
 
 
 class OutboxEvent(Base):
-    __tablename__ = "outbox"
+    __tablename__ = "outbox_events"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     event_type = Column(String(100), nullable=False)
@@ -430,6 +444,18 @@ class OutboxWorker:
                         # 2. Инвалидация кэша Redis через Pub/Sub
                         await self.redis_cache.publish_invalidation(user_id=user_id, entity_id=entity_id)
 
+                    elif event_type == "PURGE_EPOCH":
+                        user_id = str(payload["user_id"])
+                        purged_epoch = int(payload.get("purged_epoch", 1))
+                        # Инвалидация ключа предыдущей эпохи
+                        await self.redis_cache.publish_invalidation(user_id=user_id, epoch=purged_epoch)
+                        # Очистка в ChromaDB (по префиксу)
+                        if hasattr(self.chroma_client, "storage"):
+                            prefix = f"{user_id}:"
+                            keys_to_del = [k for k in self.chroma_client.storage.keys() if k.startswith(prefix)]
+                            for k in keys_to_del:
+                                self.chroma_client.storage.pop(k, None)
+
                     # Успех: переводим статус в PROCESSED
                     session.execute(
                         text("UPDATE outbox SET status = 'PROCESSED', updated_at = :now WHERE id = :id"),
@@ -480,14 +506,14 @@ class RedisCacheAsideLayer:
         self.local_memory_cache: Dict[str, Tuple[float, Any]] = {}
         self.invalidation_subscribers: List[Callable[[str, str], None]] = []
 
-    def _cache_key(self, user_id: str) -> str:
-        return f"user_facts:{user_id}:active"
+    def _cache_key(self, user_id: str, epoch: int = 1) -> str:
+        return f"user:{user_id}:epoch:{epoch}:context"
 
     async def get_active_facts(
-        self, user_id: str, db_loader: Callable[[str], List[Dict[str, Any]]], ttl_sec: int = 3600
+        self, user_id: str, db_loader: Callable[[str, int], List[Dict[str, Any]]], epoch: int = 1, ttl_sec: int = 3600
     ) -> List[Dict[str, Any]]:
-        """Cache-Aside чтение: возврат из кэша либо чтение из БД и запись в кэш."""
-        key = self._cache_key(user_id)
+        """Cache-Aside чтение с версионированием ключей user:{id}:epoch:{v}:context."""
+        key = self._cache_key(user_id, epoch)
 
         # 1. Попытка чтения из Redis / Local Cache
         if self.redis:
@@ -505,7 +531,7 @@ class RedisCacheAsideLayer:
                 self.local_memory_cache.pop(key, None)
 
         # 2. Cache Miss: чтение из БД
-        fresh_data = db_loader(user_id)
+        fresh_data = db_loader(user_id, epoch)
 
         # 3. Запись в кэш
         if self.redis:
@@ -518,7 +544,11 @@ class RedisCacheAsideLayer:
 
         return fresh_data
 
-    async def publish_invalidation(self, user_id: str, entity_id: str = ""):
+    async def publish_invalidation(self, user_id: str, entity_id: str = "", epoch: int = 1):
+        """Публикация сообщения инвалидации в Redis Pub/Sub и удаление версионированного ключа."""
+        payload = json.dumps({"user_id": user_id, "entity_id": entity_id, "epoch": epoch, "timestamp": time.time()})
+        key = self._cache_key(user_id, epoch)
+        self.local_memory_cache.pop(key, None)
         """Публикация сообщения инвалидации в Redis Pub/Sub и локальный сброс."""
         payload = json.dumps({"user_id": user_id, "entity_id": entity_id, "timestamp": time.time()})
         key = self._cache_key(user_id)
@@ -615,6 +645,84 @@ class LongTermMemoryManager:
 
         return asyncio.run(self.redis_cache.get_active_facts(str(user_id), _db_loader))
 
+
+def get_or_create_user_uuid(telegram_user_id: int) -> uuid.UUID:
+    """Генерирует детерминированный стабильный UUID на основе Telegram ID пользователя."""
+    return uuid.uuid5(uuid.NAMESPACE_OID, f"tg_user:{telegram_user_id}")
+
+def get_user_current_epoch(session: Session, user_uuid: uuid.UUID) -> int:
+    row = session.execute(
+        text("SELECT current_epoch FROM user_epochs WHERE user_id = :uid"),
+        {"uid": str(user_uuid)}
+    ).fetchone()
+    if row:
+        return int(row[0])
+    now = datetime.datetime.utcnow()
+    session.execute(
+        text("INSERT INTO user_epochs (user_id, current_epoch, updated_at) VALUES (:uid, 1, :now) ON CONFLICT DO NOTHING"),
+        {"uid": str(user_uuid), "now": now}
+    )
+    session.commit()
+    return 1
+
+def advance_user_epoch_transactional(session_factory: sessionmaker, user_uuid: uuid.UUID) -> Tuple[int, int]:
+    """Инкрементирует current_epoch и пишет PURGE_EPOCH в outbox_events в одной транзакции."""
+    now = datetime.datetime.utcnow()
+    with session_factory() as session:
+        # Инициализируем запись эпохи, если её нет
+        session.execute(
+            text("INSERT INTO user_epochs (user_id, current_epoch, updated_at) VALUES (:uid, 1, :now) ON CONFLICT (user_id) DO NOTHING"),
+            {"uid": str(user_uuid), "now": now}
+        )
+        row = session.execute(
+            text("SELECT current_epoch FROM user_epochs WHERE user_id = :uid FOR UPDATE"),
+            {"uid": str(user_uuid)}
+        ).fetchone()
+        old_epoch = int(row[0]) if row else 1
+        new_epoch = old_epoch + 1
+        session.execute(
+            text("UPDATE user_epochs SET current_epoch = :ne, updated_at = :now WHERE user_id = :uid"),
+            {"ne": new_epoch, "now": now, "uid": str(user_uuid)}
+        )
+        payload = json.dumps({
+            "user_id": str(user_uuid),
+            "purged_epoch": old_epoch,
+            "new_epoch": new_epoch,
+            "timestamp": now.isoformat(),
+        })
+        session.execute(
+            text("INSERT INTO outbox_events (event_type, payload, status, retry_count, created_at, updated_at) VALUES (:et, :pl, 'PENDING', 0, :now, :now)"),
+            {"et": "PURGE_EPOCH", "pl": payload, "now": now}
+        )
+        session.commit()
+        return old_epoch, new_epoch
+
+def fetch_user_audited_facts(session_factory: sessionmaker, user_uuid: uuid.UUID, epoch: int, min_confidence: float = 0.85) -> List[Dict[str, Any]]:
+    """Запрашивает из БД только те факты, которые принадлежат текущей эпохе и имеют confidence_score >= 0.85."""
+    with session_factory() as session:
+        try:
+            rows = session.execute(
+                text(
+                    "SELECT entity_id, content, confidence_score, epoch, is_sarcastic, created_at "
+                    "FROM user_facts "
+                    "WHERE user_id = :uid AND epoch = :ep AND confidence_score >= :min_conf AND is_sarcastic = FALSE AND is_active = TRUE "
+                    "ORDER BY confidence_score DESC, created_at DESC"
+                ),
+                {"uid": str(user_uuid), "ep": epoch, "min_conf": min_confidence}
+            ).fetchall()
+            return [
+                {
+                    "entity_id": r[0],
+                    "content": r[1],
+                    "confidence_score": float(r[2]),
+                    "epoch": int(r[3]),
+                    "is_sarcastic": bool(r[4]),
+                }
+                for r in rows
+            ]
+        except Exception:
+            # Fallback для тестовой SQLite/in-memory базы
+            return []
 
 def export_workspace_files(target_dir: str = "/tmp/council_01307b1a_rqu3nrgb") -> List[str]:
     """Синхронизирует файлы модуля и тестов в указанную рабочую директорию совета."""

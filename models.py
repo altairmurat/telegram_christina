@@ -319,6 +319,29 @@ class CouncilMemory(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 
 
+class UserEpoch(Base):
+    """Версионирование эпох контекста пользователя для мгновенного сброса памяти без race condition."""
+    __tablename__ = "user_epochs"
+
+    user_id = Column(String, primary_key=True)  # UUID пользователя в строковом представлении
+    current_epoch = Column(Integer, nullable=False, default=1)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+
+class OutboxEventRecord(Base):
+    """Таблица Transactional Outbox для синхронизации с ChromaDB и внешними сервисами."""
+    __tablename__ = "outbox_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    event_type = Column(String(100), nullable=False)  # PURGE_EPOCH, USER_FACT_UPSERT
+    payload = Column(Text, nullable=False)  # JSON-строка
+    status = Column(String(50), default="PENDING", nullable=False, index=True)  # PENDING, PROCESSED, FAILED
+    retry_count = Column(Integer, default=0, nullable=False)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+
 class CouncilWorkerHeartbeat(Base):
     """Heartbeat локального ПК-воркера с Claude Code Pro CLI и Google Antigravity SDK."""
     __tablename__ = "council_worker_heartbeats"
