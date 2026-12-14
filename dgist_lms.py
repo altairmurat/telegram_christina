@@ -252,12 +252,11 @@ def load_manual_scores(uid: int, course_id: str) -> dict:
         db.close()
 
 
-def set_manual_score(uid: int, course_id: str, item: str, score: float | None, possible: float | None = None, custom: bool = False) -> dict:
-    """score=None удаляет вписанный балл."""
+HIDDEN_KEY = "__hidden__"
+
+
+def _update_manual_data(uid: int, course_id: str, mutate) -> dict:
     _ensure_tables()
-    item = (item or "").strip()[:80]
-    if not item:
-        raise ValueError("пустое название работы")
     db = SessionLocal()
     try:
         row = db.query(models.LmsManualScore).filter_by(telegram_user_id=uid, course_id=course_id).first()
@@ -270,10 +269,7 @@ def set_manual_score(uid: int, course_id: str, item: str, score: float | None, p
                 data = json.loads(decrypt(row.data_enc)) or {}
             except Exception:
                 data = {}
-        if score is None:
-            data.pop(item, None)
-        else:
-            data[item] = {"score": float(score), "possible": float(possible) if possible else None, "custom": bool(custom)}
+        mutate(data)
         row.data_enc = encrypt(json.dumps(data, ensure_ascii=False))
         row.updated_at = datetime.datetime.utcnow()
         db.commit()
@@ -283,6 +279,59 @@ def set_manual_score(uid: int, course_id: str, item: str, score: float | None, p
         raise
     finally:
         db.close()
+
+
+def toggle_hidden_item(uid: int, course_id: str, item: str) -> bool:
+    """Скрывает/возвращает работу из LMS только для этого студента. Возвращает True, если теперь скрыта."""
+    state = {}
+
+    def _mut(data):
+        hidden = list(data.get(HIDDEN_KEY, []))
+        if item in hidden:
+            hidden.remove(item)
+            state["hidden"] = False
+        else:
+            hidden.append(item)
+            state["hidden"] = True
+        data[HIDDEN_KEY] = hidden
+
+    _update_manual_data(uid, course_id, _mut)
+    return state["hidden"]
+
+
+def hidden_items(uid: int, course_id: str) -> list[str]:
+    return list(load_manual_scores(uid, course_id).get(HIDDEN_KEY, []))
+
+
+def remove_policy_component(uid: int, course_id: str, index: int) -> dict:
+    """Удаляет компонент из общей системы оценивания курса (видно всем студентам курса)."""
+    policy = load_policy(uid, course_id)
+    if not policy or not policy.get("components"):
+        raise LmsError("системы оценивания нет")
+    comps = list(policy["components"])
+    if not 0 <= index < len(comps):
+        raise LmsError("компонент не найден — обнови карточку курса")
+    comps.pop(index)
+    policy["components"] = comps
+    policy["source"] = "manual"
+    policy["found"] = bool(comps)
+    save_policy(uid, course_id, policy)
+    return policy
+
+
+def set_manual_score(uid: int, course_id: str, item: str, score: float | None, possible: float | None = None, custom: bool = False) -> dict:
+    """score=None удаляет вписанный балл."""
+    item = (item or "").strip()[:80]
+    if not item or item == HIDDEN_KEY:
+        raise ValueError("пустое название работы")
+
+    def _mut(data):
+        if score is None:
+            data.pop(item, None)
+        else:
+            data[item] = {"score": float(score), "possible": float(possible) if possible else None, "custom": bool(custom)}
+
+    return _update_manual_data(uid, course_id, _mut)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -607,9 +656,14 @@ def get_course_grades(uid: int, course_id: str, refresh: bool = False) -> list[d
 
 def merge_manual_scores(items: list[dict], manual: dict) -> list[dict]:
     """Подставляет баллы, вписанные студентом, туда, где LMS оценки ещё нет; LMS всегда в приоритете."""
+    hidden = {n.lower() for n in manual.get(HIDDEN_KEY, [])}
+    manual = {k: v for k, v in manual.items() if k != HIDDEN_KEY}
     out = []
     seen = set()
     for g in items:
+        if g["name"].lower() in hidden and not g["calculated"]:
+            seen.add(g["name"].lower())
+            continue
         g = dict(g, manual=False)
         key = g["name"]
         seen.add(key.lower())
@@ -622,7 +676,7 @@ def merge_manual_scores(items: list[dict], manual: dict) -> list[dict]:
         out.append(g)
     extra_pos = max((g.get("position") or 0 for g in items), default=0) + 1
     for name, m in manual.items():
-        if name.lower() in seen:
+        if name.lower() in seen or name.lower() in hidden:
             continue
         out.append({
             "name": name, "score": m["score"], "possible": m.get("possible") or 100.0, "text": None,
@@ -872,18 +926,42 @@ def extract_course_policy(uid: int, course: dict, refresh: bool = False) -> dict
         ).model_dump()
         policy["source_files"] = policy.get("source_files") or used
 
-    # Вписанную студентами систему оценивания не затираем, если в файлах ничего не нашлось
-    if manual_found and not policy.get("found"):
+    # Вписанную студентами систему оценивания не затираем: веса остаются их, а кёрв/шкалу/правила
+    # из силлабуса подставляем только туда, где студенты ничего не указали
+    if manual_found:
         existing["checked_files"] = used
+        if policy.get("found"):
+            existing["syllabus"] = {k: policy.get(k) for k in _SYLLABUS_DETAIL_KEYS}
+            _fill_from_syllabus(existing)
+        existing["extracted_at"] = datetime.datetime.utcnow().isoformat(timespec="seconds")
+        save_policy(uid, course["id"], existing, course_name=course.get("name"))
         return existing
 
     policy["checked_files"] = used
     policy["source"] = "syllabus"
+    if policy.get("found"):
+        policy["syllabus"] = {k: policy.get(k) for k in _SYLLABUS_DETAIL_KEYS}
     policy["extracted_at"] = datetime.datetime.utcnow().isoformat(timespec="seconds")
     if existing and existing.get("class_stats"):
         policy["class_stats"] = existing["class_stats"]
     save_policy(uid, course["id"], policy, course_name=course.get("name"))
     return policy
+
+
+_SYLLABUS_DETAIL_KEYS = ("grading_type", "curve", "curve_details", "letter_cutoffs", "other_rules")
+
+
+def _fill_from_syllabus(policy: dict) -> None:
+    """Дополняет вписанную вручную систему кёрвом/шкалой/правилами из силлабуса, если студент их не указал."""
+    syl = policy.get("syllabus") or {}
+    filled = []
+    for k in _SYLLABUS_DETAIL_KEYS:
+        mine = policy.get(k)
+        theirs = syl.get(k)
+        if theirs and theirs != "unknown" and (not mine or mine == "unknown"):
+            policy[k] = theirs
+            filled.append(k)
+    policy["filled_from_syllabus"] = filled
 
 
 def save_manual_policy(uid: int, course: dict, text: str) -> dict:
@@ -915,6 +993,12 @@ def save_manual_policy(uid: int, course: dict, text: str) -> dict:
     })
     if existing.get("class_stats"):
         policy["class_stats"] = existing["class_stats"]
+    syllabus = existing.get("syllabus") or (
+        {k: existing.get(k) for k in _SYLLABUS_DETAIL_KEYS} if existing.get("source") == "syllabus" and existing.get("found") else None
+    )
+    if syllabus:
+        policy["syllabus"] = syllabus
+        _fill_from_syllabus(policy)
     save_policy(uid, course["id"], policy, course_name=course.get("name"))
     return policy
 

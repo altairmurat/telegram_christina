@@ -54,6 +54,7 @@ def _fmt_num(x) -> str:
 
 def _hub_buttons() -> list:
     return [
+        [Button.inline("⚡ Всё сразу: обновить и спрогнозировать", b"lms:all:")],
         [Button.inline("📊 Мои оценки", b"lms:g:"), Button.inline("🔮 Прогноз грейда", b"lms:f:")],
         [Button.inline("📚 Системы оценивания", b"lms:p:")],
         [Button.inline("🔌 Отключить LMS", b"lms:off")],
@@ -146,6 +147,10 @@ def _policy_lines(policy: dict | None, standing: dict) -> list[str]:
         out.append(f"🔤 Шкала: {esc(policy['letter_cutoffs'])}")
     if policy.get("other_rules"):
         out.append(f"⚠️ {esc(policy['other_rules'])}")
+    if policy.get("filled_from_syllabus"):
+        names = {"curve": "кёрв", "curve_details": "кёрв", "letter_cutoffs": "шкала", "other_rules": "правила", "grading_type": "тип оценивания"}
+        filled = ", ".join(dict.fromkeys(names.get(k, k) for k in policy["filled_from_syllabus"]))
+        out.append(f"<i>📄 Из силлабуса дополнено: {esc(filled)}</i>")
     if standing.get("weighted_percent") is not None:
         out.append(f"▸ Итого сейчас: <b>{_fmt_num(standing['weighted_percent'])}%</b> <i>(оценено {int(standing['weight_covered'])}% веса)</i>")
     src = ", ".join(policy.get("source_files") or [])
@@ -198,10 +203,44 @@ def build_course_detail(uid: int, course_id: str) -> tuple[str, list]:
     btns = [
         [Button.inline("🔮 Прогноз по курсу", f"lms:fc:{course_id}".encode()), Button.inline("✍️ Вписать балл", f"lms:ms:{course_id}".encode())],
         [Button.inline(edit_label, f"lms:ep:{course_id}".encode()), Button.inline(read_label, f"lms:rp:{course_id}".encode())],
-        [Button.inline("👥 Среднее и σ класса", f"lms:s:{course_id}".encode())],
+        [Button.inline("👥 Среднее и σ класса", f"lms:s:{course_id}".encode()), Button.inline("🧹 Убрать лишнее", f"lms:cl:{course_id}".encode())],
         [Button.inline("⬅️ К списку курсов", f"lms:g:{term_key}".encode())],
     ]
     return text, btns
+
+
+def _cleanup_entries(uid: int, course_id: str) -> tuple[list[dict], list[str]]:
+    """(компоненты общей системы оценивания, работы для скрытия: видимые + уже скрытые)."""
+    policy = lms.load_policy(uid, course_id) or {}
+    comps = policy.get("components") or [] if policy.get("found") else []
+    visible = [g["name"] for g in lms.get_course_grades(uid, course_id) if not g["calculated"] and not g.get("custom")]
+    hidden = lms.hidden_items(uid, course_id)
+    return comps, visible + [h for h in hidden if h not in visible]
+
+
+def build_cleanup(uid: int, course_id: str) -> tuple[str, list]:
+    comps, items = _cleanup_entries(uid, course_id)
+    hidden = set(lms.hidden_items(uid, course_id))
+    lines = ["🧹 <b>Убрать лишнее</b>", ""]
+    btns = []
+    if comps:
+        lines.append("🗑 <b>Компоненты грейдинга</b> — нажми, чтобы удалить. <i>Они общие для всех студентов курса.</i>")
+        for i, c in enumerate(comps):
+            btns.append([Button.inline(f"🗑 {c.get('name', '?')[:30]} · {_fmt_num(float(c.get('weight_percent') or 0))}%", f"lms:dc:{course_id}|{i}".encode())])
+    if items:
+        lines.append("🙈 <b>Работы</b> — нажми, чтобы скрыть из расчёта (только для тебя), ещё раз — вернуть.")
+        row = []
+        for i, name in enumerate(items):
+            row.append(Button.inline(f"{'👁 вернуть' if name in hidden else '🙈'} {name[:22]}", f"lms:hi:{course_id}|{i}".encode()))
+            if len(row) == 2:
+                btns.append(row)
+                row = []
+        if row:
+            btns.append(row)
+    if not comps and not items:
+        lines.append("<i>Убирать нечего.</i>")
+    btns.append([Button.inline("✅ Готово", f"lms:c:{course_id}".encode())])
+    return "\n".join(lines), btns
 
 
 def _work_items(uid: int, course_id: str) -> list[dict]:
@@ -335,14 +374,17 @@ async def _ensure_policies(uid: int, courses: list[dict], status_msg, force: boo
             print(f"[LMS] policy extraction failed for {c['id']}: {ex}")
 
 
-async def run_lms_forecast(event, uid: int, course_hint: str = "", term_key: str | None = None, course_id: str | None = None, edit_msg=None):
+async def run_lms_forecast(event, uid: int, course_hint: str = "", term_key: str | None = None, course_id: str | None = None, edit_msg=None, refresh: bool = False):
     if uid in _busy:
         await event.reply("⏳ Уже считаю прогноз, подожди немного.")
         return
     _busy.add(uid)
     st = edit_msg
     try:
-        courses = await asyncio.to_thread(lms.list_courses, uid)
+        if refresh:
+            if edit_msg is not None:
+                await edit_msg.edit("🔄 Обновляю курсы и оценки из LMS…")
+        courses = await asyncio.to_thread(lms.list_courses, uid, refresh)
         term = _term_by_key(courses, term_key)
         targets = [c for c in courses if c["term"] == term]
         title = lms.term_label(term)
@@ -360,6 +402,9 @@ async def run_lms_forecast(event, uid: int, course_hint: str = "", term_key: str
             st = await event.reply("🔮 Собираю оценки и системы оценивания…")
         else:
             await st.edit("🔮 Собираю оценки и системы оценивания…")
+        if refresh:
+            for c in targets:
+                await asyncio.to_thread(lms.get_course_grades, uid, c["id"], True)
         await _ensure_policies(uid, targets, st)
         await st.edit("🧮 Считаю прогноз…")
         fc = await asyncio.to_thread(lms.build_forecast, uid, targets)
@@ -687,6 +732,28 @@ def register_lms_handlers(client, user_states: dict):
                 "Сохраню её <b>для всех студентов этого курса</b>. Отмена — /cancel" + current,
                 parse_mode="html",
             )
+        if action == "all":
+            await event.answer("⚡ Обновляю всё…")
+            msg = await event.get_message()
+            return await run_lms_forecast(event, uid, term_key=arg or None, edit_msg=msg, refresh=True)
+        if action == "cl":
+            await event.answer()
+            return await _show(event, build_cleanup, uid, arg, edit=True)
+        if action in ("dc", "hi"):
+            course_id, _, idx = arg.partition("|")
+            comps, items = await asyncio.to_thread(_cleanup_entries, uid, course_id)
+            pool = comps if action == "dc" else items
+            try:
+                target = pool[int(idx)]
+            except (ValueError, IndexError):
+                return await event.answer("Список устарел — открой заново", alert=True)
+            if action == "dc":
+                await asyncio.to_thread(lms.remove_policy_component, uid, course_id, int(idx))
+                await event.answer(f"🗑 Удалила «{target.get('name')}»")
+            else:
+                now_hidden = await asyncio.to_thread(lms.toggle_hidden_item, uid, course_id, target)
+                await event.answer("🙈 Скрыла" if now_hidden else "👁 Вернула")
+            return await _show(event, build_cleanup, uid, course_id, edit=True)
         if action == "ms":
             await event.answer()
             return await _show(event, build_score_picker, uid, arg, edit=True)

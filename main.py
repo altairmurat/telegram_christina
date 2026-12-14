@@ -83,6 +83,7 @@ from briefing_and_digest import (
     register_briefing_and_digest_handlers, build_morning_briefing_html,
     run_group_digest
 )
+from main_menu import register_main_menu, MENU_BUTTON_TEXT
 from lms_bot_handlers import register_lms_handlers, handle_lms_conversation_step, run_lms_grades, run_lms_forecast, run_lms_hub
 from aicommunity_handlers import (
     aicommunity_router, register_aicommunity_handlers,
@@ -1156,6 +1157,10 @@ async def startup_event():
     register_aicommunity_handlers(client, user_states)
     register_family_doc_handlers(client, user_states)
     register_lms_handlers(client, user_states)
+    register_main_menu(
+        client, user_states, is_owner=is_owner, show_calendar=show_calendar_cmd,
+        build_auth_url=build_auth_url, load_user_creds=load_user_creds, help_builder=build_help_html,
+    )
     await client.start(bot_token=BOT_TOKEN)
     global BOT_USERNAME
     try:
@@ -1816,7 +1821,7 @@ async def necessary_task_handler(event):
         except Exception as ex:
             print(f"Record group msg error: {ex}")
 
-    if event.text and event.text.startswith("/"): return
+    if event.text and (event.text.startswith("/") or event.text == MENU_BUTTON_TEXT): return
     uid, sender = event.sender_id, await event.get_sender()
     state = user_states.get(uid)
 
