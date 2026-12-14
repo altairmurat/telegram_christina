@@ -857,9 +857,10 @@ class AntigravityHybridAdapter:
         candidates: list[str] = []
         for m in (
             (os.getenv("ANTIGRAVITY_MODEL") or "").strip(),
-            "gemini-2.5-pro",
             (os.getenv("GEMINI_MODEL") or "").strip(),
-            "gemini-2.5-flash",
+            "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash",
             "gemini-3.5-flash-lite",
         ):
             if m and m not in candidates:
@@ -1213,18 +1214,31 @@ class ClaudeHybridAdapter:
             "ACT AS MODEL=1 (INDEPENDENT PRINCIPAL REVIEWER / ARCHITECT). "
             "Adopt a contrasting, deeply skeptical Staff-Engineer perspective.\n\n" + system_instructions
         )
-        model_name = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
-        resp = gclient.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=critic_sys,
-                response_mime_type="application/json",
-                response_schema=schema_cls,
-                temperature=0.35,
-            ),
-        )
-        return schema_cls.model_validate_json(resp.text or "{}"), model_name
+        last_err: Exception | None = None
+        for model_name in (
+            (os.getenv("GEMINI_MODEL") or "").strip(),
+            "gemini-3.8-flash",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+        ):
+            if not model_name:
+                continue
+            try:
+                resp = gclient.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=critic_sys,
+                        response_mime_type="application/json",
+                        response_schema=schema_cls,
+                        temperature=0.35,
+                    ),
+                )
+                return schema_cls.model_validate_json(resp.text or "{}"), model_name
+            except Exception as exc:
+                last_err = exc
+                logger.warning("[Council Critic] model %s failed (%s), trying next...", model_name, exc)
+        raise RuntimeError(f"All Gemini critic models failed: {last_err}")
 
 
 # ============================================================================
