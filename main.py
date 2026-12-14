@@ -1,4 +1,4 @@
-import os, io, asyncio, base64, hashlib, hmac, html, secrets, json, re, time, urllib.parse, datetime
+import os, io, asyncio, base64, hashlib, hmac, html, secrets, json, re, time, urllib.parse, datetime, uuid
 from collections import defaultdict
 from email.message import EmailMessage
 from fastapi import FastAPI, Header, HTTPException, Request as FastAPIRequest
@@ -83,6 +83,7 @@ from briefing_and_digest import (
     register_briefing_and_digest_handlers, build_morning_briefing_html,
     run_group_digest
 )
+from lms_bot_handlers import register_lms_handlers, handle_lms_conversation_step, run_lms_grades, run_lms_forecast, run_lms_hub
 from aicommunity_handlers import (
     aicommunity_router, register_aicommunity_handlers,
     handle_aicommunity_conversation_step, handle_council_natural_intent,
@@ -583,6 +584,18 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
         return False
     reply_text = await extract_reply_context(event)
     intent = await parse_user_intent(text, user_id=user_id, reply_text=reply_text)
+
+    if intent.is_lms:
+        if intent.lms_action == "forecast":
+            if not event.is_private:
+                await event.reply("🔒 Оценки — личное. Напиши мне в личку: /forecast")
+            else:
+                await run_lms_forecast(event, user_id, course_hint=intent.lms_course)
+        elif intent.lms_action == "hub":
+            await run_lms_hub(event, user_id)
+        else:
+            await run_lms_grades(event, user_id, course_hint=intent.lms_course)
+        return True
 
     if intent.is_expense:
         if intent.expense_action == "summary":
@@ -1117,6 +1130,7 @@ async def startup_event():
     register_docs_guard_handlers(client, user_states)
     register_briefing_and_digest_handlers(client, user_states)
     register_aicommunity_handlers(client, user_states)
+    register_lms_handlers(client, user_states)
     await client.start(bot_token=BOT_TOKEN)
     global BOT_USERNAME
     try:
@@ -1140,6 +1154,8 @@ async def startup_event():
                 types.BotCommand("deadlines", "Дедлайны из Gmail или PDF"),
                 types.BotCommand("paper", "Статьи arXiv/PDF (Base Lab)"),
                 types.BotCommand("digest", "Дайджест переписки в группе"),
+                types.BotCommand("grades", "Оценки из DGIST LMS"),
+                types.BotCommand("forecast", "Прогноз итоговых грейдов"),
                 types.BotCommand("dinner", "Лекции с бесплатным ужином"),
                 types.BotCommand("everytime", "Лента DGIST Everytime"),
                 types.BotCommand("insta", "InstaSwipe Mini App (Instagram)"),
@@ -1253,6 +1269,7 @@ def build_help_html(owner: bool, expanded: bool = False) -> tuple[str, list]:
             "• ☀️ <b>День и группа:</b> /briefing (сводка дня), /digest (сводка чата)",
             "• 🍱 <b>Кампус DGIST:</b> /food (меню столовой), /bus (ближайшие шаттлы)",
             "• 💸 <b>Финансы и виза:</b> /spent (<i>«покушал 5500вон»</i>, чеки), /visa (сроки ARC/документов)",
+            "• 📊 <b>Оценки LMS:</b> /grades (все оценки), /forecast (прогноз грейда), /lms",
             "• 🔬 <b>Учёба и Base Lab:</b> /deadlines (силлабус/Gmail→календарь), /paper (arXiv/PDF + BibTeX)",
             "• 🎓 <b>Портал и ивенты:</b> /everytime, /dinner, /register, /calendar, /insta",
             "• 💬 <b>Чат, фото и PDF:</b> ответы, голос, PDF, /clear, /cancel",
@@ -1271,6 +1288,7 @@ def build_help_html(owner: bool, expanded: bool = False) -> tuple[str, list]:
         "• /bus — ближайшие шаттлы с обратным отсчётом",
         "• /deadlines [текст] — дедлайны из Gmail или PDF силлабуса",
         "• /paper [url|watch темы|digest] — статьи arXiv/PDF, BibTeX и дайджест",
+        "• /lms, /grades [курс], /forecast [курс], /connectlms, /disconnectlms — оценки DGIST LMS и прогноз грейда",
         "• /dinner, /register, /myprofile — лекции и автозаполнение форм",
         "• /everytime, /etmute, /etkeywords, /connecteverytime — Everytime",
         "",
@@ -1812,6 +1830,7 @@ async def necessary_task_handler(event):
             return
 
     if await handle_dgist_conversation_step(event, uid, state, user_states): return
+    if await handle_lms_conversation_step(event, uid, state, user_states): return
     if await handle_everytime_conversation_step(event, uid, state, user_states): return
     if await handle_event_reg_conversation_step(client, event, uid, state, user_states): return
     if await handle_instaswipe_conversation_step(client, event, uid, state, user_states): return

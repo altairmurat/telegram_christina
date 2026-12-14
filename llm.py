@@ -394,6 +394,7 @@ class UserIntent(BaseModel):
             "'video' ONLY if user explicitly asks to generate/create/make a video or animate a photo; "
             "'ai_council' if user asks Christina to pass/delegate a task to Antigravity AND Claude (or start/check/steer/stop a debate/council between Antigravity and Claude Code, e.g. 'дай задачу антигравити и клоду: ...', 'пусть клод и антигравити обсудят и сделают ...', 'передай клоду с антигравити ...', 'открой совет ии', 'останови спор клода и антигравити'); "
             "'instagram' if user asks to open InstaSwipe / Instagram followers checker Mini App, check Instagram stats/radar, or manage Instagram unfollowers (e.g. 'открой инстасвайп', 'проверь инсту', 'чекер подписчиков инсты', 'покажи инста-радар'); if user asks a specific question about a username or list of unfollowers (e.g. 'взаимна ли @user в инсте?', 'назови топ невзаимных в инсте'), set intent='instagram' and instagram_action='query'; "
+            "'lms' if user asks about THEIR OWN course grades/scores/marks from DGIST LMS / Blackboard, or asks what final grade they will probably get, or about grading policy/curve of their courses (e.g. 'какие у меня оценки', 'покажи оценки по физике', 'сколько я набрал за мидтерм', 'как думаешь какой грейд я получу', 'прогноз грейда по ООП', 'есть ли керв по матану'); "
             "'event_register' if user asks to register/sign up/apply for a DGIST post, lecture, seminar, event, or fill a registration form "
             "(e.g. 'вот запиши на этот ивент', 'запиши на пост #5', 'запиши меня на 11 ивент', 'запиши туда', 'подай заявку на лекцию', "
             "'найди лекции с бесплатным ужином', 'заполни эту гугл форму https://...') — UNLESS user explicitly asks to add it to calendar/reminders ('в календарь', 'напомни', 'в расписание'); "
@@ -427,6 +428,9 @@ class UserIntent(BaseModel):
     )
     is_instagram: bool = Field(default=False, description="True if intent == 'instagram'")
     instagram_action: str = Field(default="hub", description="'hub' to open InstaSwipe Mini App & radar card, 'query' if user asks a specific analytical question about their Instagram followers/unfollowers/@username")
+    is_lms: bool = Field(default=False, description="True if intent == 'lms'")
+    lms_action: str = Field(default="grades", description="'grades' to show grades (all courses or one course), 'forecast' if user asks to predict/estimate final letter grade, 'hub' to open LMS menu/settings")
+    lms_course: str = Field(default="", description="Course keyword in ENGLISH if user mentions a specific course (e.g. 'physics', 'object-oriented', 'calculus', 'artificial intelligence'), else ''")
     is_event_register: bool = Field(default=False, description="True if intent == 'event_register'")
     event_scan_dinner: bool = Field(default=False, description="True if user asks to find/scan for lectures/events with free dinner on the portal")
     event_post_ref: str = Field(default="", description="Post number (e.g. '#24') or event title keyword if user asks to register for a specific post/lecture")
@@ -525,6 +529,7 @@ async def parse_user_intent(text: str, user_id: int | None = None, reply_text: s
         if data.intent == "video": data.is_video = True
         elif data.intent == "ai_council": data.is_ai_council = True
         elif data.intent == "instagram": data.is_instagram = True
+        elif data.intent == "lms": data.is_lms = True
         elif data.intent == "event_register": data.is_event_register = True
         elif data.intent == "expense": data.is_expense = True
         elif data.intent == "campus": data.is_campus = True

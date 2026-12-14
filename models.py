@@ -356,3 +356,27 @@ class CouncilWorkerHeartbeat(Base):
     last_heartbeat = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 
 
+
+
+class LmsAccount(Base):
+    """Подключение DGIST LMS (Blackboard). Логин, пароль и куки сессии хранятся только в зашифрованном виде (Fernet)."""
+    __tablename__ = "lms_accounts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id = Column(BigInteger, unique=True, index=True)
+    username_enc = Column(Text, nullable=False)
+    password_enc = Column(Text, nullable=False)
+    session_enc = Column(Text, nullable=True)          # зашифрованный JSON с куками lms.dgist.ac.kr
+    lms_user_id = Column(String, nullable=True)        # внутренний id Blackboard вида _12345_1 (не секрет)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class LmsCoursePolicy(Base):
+    """Система оценивания курса, извлечённая из силлабуса/первой лекции (JSON зашифрован)."""
+    __tablename__ = "lms_course_policies"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id = Column(BigInteger, index=True)
+    course_id = Column(String, index=True)             # id курса Blackboard, например _23068_1
+    policy_enc = Column(Text, nullable=True)           # зашифрованный JSON: компоненты, веса, кёрв, шкала, статистика класса
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
