@@ -407,7 +407,8 @@ class UserIntent(BaseModel):
             "'briefing' if user asks for their morning/daily briefing ('дай утренний брифинг', 'сводка на сегодня', 'планы и почта на сегодня'); "
             "'group_digest' if user explicitly asks for a summary/digest of recent group messages ('дайджест группы за 24 часа', 'кратко что обсуждали вчера в топике General'); "
             "'email' ONLY if user explicitly asks to write/send/compose an email to someone; "
-            "'pdf' ONLY if user explicitly asks to generate/create/make a PDF file or document; "
+            "'doc_studio' if user asks to create/generate/design a printable document, Word (.docx), PDF, crossword/сөзжұмбақ, kids worksheet/жұмыс парағы, lesson plan/ҚМЖ/БЖБ/ТЖБ, test, flashcards, certificate, or booklet in Kazakh, Russian, or English (e.g. 'қазақша кроссворд жасағым келген еді', 'сделай ворд документ на 3 страницы', 'балаларға тапсырма дайындап бер'); "
+            "'pdf' ONLY if user explicitly asks to generate/create/make a plain PDF file or document; "
             "'portal' ONLY if user explicitly asks to run a check/scan of the official DGIST portal right now (e.g. 'чекни портал', 'проверь портал'); "
             "'everytime' ONLY if user explicitly asks to check/parse/scan Everytime / 에브리타임 / еверитайм (e.g. 'чекни еверитайм', 'что пишут на everytime', 'парсни еверитайм'); "
             "do NOT use 'portal' or 'everytime' if user asks follow-up questions about an already shown post, asks for a link, or asks 'what does this mean' (use 'chat' for those!); "
@@ -460,6 +461,9 @@ class UserIntent(BaseModel):
     is_group_digest: bool = Field(default=False, description="True if intent == 'group_digest'")
     digest_hours: int = Field(default=24, description="Lookback window in hours for group digest (e.g. 6, 24, 48, 168)")
     is_email: bool = Field(default=False, description="True if intent == 'email'")
+    is_doc_studio: bool = Field(default=False, description="True if intent == 'doc_studio'")
+    doc_studio_format: str = Field(default="", description="'docx' if user requested Word/docx, 'pdf' if PDF, else ''")
+    doc_studio_pages: int = Field(default=0, description="Requested number of pages if specified (e.g. 2, 3, 5), else 0")
     is_pdf: bool = Field(default=False, description="True if intent == 'pdf'")
     is_portal: bool = Field(default=False, description="True if intent == 'portal'")
     is_everytime: bool = Field(default=False, description="True if intent == 'everytime'")
@@ -539,6 +543,7 @@ async def parse_user_intent(text: str, user_id: int | None = None, reply_text: s
         elif data.intent == "briefing": data.is_briefing = True
         elif data.intent == "group_digest": data.is_group_digest = True
         elif data.intent == "email": data.is_email = True
+        elif data.intent == "doc_studio": data.is_doc_studio = True
         elif data.intent == "pdf": data.is_pdf = True
         elif data.intent == "portal": data.is_portal = True
         elif data.intent == "everytime": data.is_everytime = True

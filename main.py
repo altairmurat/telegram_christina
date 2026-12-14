@@ -89,6 +89,12 @@ from aicommunity_handlers import (
     handle_aicommunity_conversation_step, handle_council_natural_intent,
     try_handle_reply_to_council_message
 )
+from family_doc_handlers import (
+    register_family_doc_handlers, handle_family_doc_conversation_step,
+    try_handle_photo_batch_for_doc_studio, try_handle_doc_reply_or_followup,
+    run_doc_studio_create
+)
+from family_doc_studio import is_family_doc_user
 
 os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
 app = FastAPI()
@@ -579,6 +585,9 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
         return True
     if await try_handle_reply_to_council_message(event, user_id, text):
         return True
+    _doc_sender = await event.get_sender()
+    if await try_handle_doc_reply_or_followup(client, event, user_id, _doc_sender, text):
+        return True
     norm_trivial = re.sub(r"[!.,?~\s]+", " ", (text or "").strip().lower()).strip()
     if not norm_trivial or norm_trivial in _TRIVIAL_CHAT_WORDS:
         return False
@@ -741,6 +750,21 @@ async def try_handle_email_intent(event, user_id: int, text: str) -> bool:
         ans = await answer_with_group_context(text, ctx, user_id=user_id)
         await send_response_smart(client, event, ans, user_text=text)
         return True
+
+    if intent.is_doc_studio or intent.is_pdf:
+        _uname_doc = getattr(_doc_sender, "username", None) if _doc_sender else None
+        if await asyncio.to_thread(is_family_doc_user, user_id, _uname_doc):
+            await run_doc_studio_create(
+                client,
+                event,
+                user_id,
+                text,
+                preferred_format=intent.doc_studio_format or "",
+                requested_pages=int(intent.doc_studio_pages or 0),
+            )
+            return True
+        if intent.is_doc_studio and not intent.is_pdf:
+            return False
 
     if intent.is_pdf:
         status = await event.reply("📄 Генерирую PDF-файл, подожди пару секунд...")
@@ -1130,6 +1154,7 @@ async def startup_event():
     register_docs_guard_handlers(client, user_states)
     register_briefing_and_digest_handlers(client, user_states)
     register_aicommunity_handlers(client, user_states)
+    register_family_doc_handlers(client, user_states)
     register_lms_handlers(client, user_states)
     await client.start(bot_token=BOT_TOKEN)
     global BOT_USERNAME
@@ -1305,6 +1330,7 @@ def build_help_html(owner: bool, expanded: bool = False) -> tuple[str, list]:
             "",
             "<b>Только для владельца:</b>",
             "• /council [задача], /steer, /force, /council_stop, /council_ws — совет Antigravity ↔ Claude",
+            "• /addDocUser (/addMom), /delDocUser, /listDocUsers, /doc — Студия PDF/Word/кроссвордов для семьи",
             "• /checkportal, /connectmyportal, /disconnectportal",
             "• /sendShak, /antigravity, /addAdminShak, /delAdminShak",
         ])
@@ -1315,6 +1341,19 @@ def build_help_html(owner: bool, expanded: bool = False) -> tuple[str, list]:
 @client.on(events.NewMessage(pattern=r'^/start(@\w+)?(\s|$)'))
 async def start_msg(e):
     remember_group_topic(e)
+    sender = await e.get_sender()
+    uname = getattr(sender, "username", None) if sender else None
+    if not is_owner(e.sender_id) and await asyncio.to_thread(is_family_doc_user, e.sender_id, uname):
+        await e.reply(
+            "Сәлеметсіз бе! Мен Кристина — сіздің көмекшіңізбін 🌸\n\n"
+            "Маған кез келген тапсырманы <b>қазақша немесе орысша</b> жаза салыңыз "
+            "(немесе <b>дауыстық хабарлама / үлгі фотолар</b> жіберіңіз) — "
+            "мен әдемі <b>PDF</b> немесе <b>Word (.docx)</b> құжат, кроссворд, жұмыс парағы немесе тест дайындап беремін!\n\n"
+            "✏️ <i>Бірдеңені өзгерткіңіз келсе, дайын файлға жауап (Reply) беріп жаза салыңыз.</i>\n"
+            "📚 Құжаттар мәзірі: /doc",
+            parse_mode="html",
+        )
+        return
     await e.reply('Привет! Я Кристина — твой личный ассистент.\nНажми /help, чтобы посмотреть команды!')
 
 @client.on(events.NewMessage(pattern=r'^/help(@\w+)?(\s|$)'))
@@ -1733,6 +1772,8 @@ async def _process_photo_batch_with_prompt(event, uid: int, sender, msgs: list, 
             m_type = (getattr(getattr(msgs[0], "file", None), "mime_type", "") or "").lower()
             await parse_receipt_image_and_log(event, uid, raw, caption=prompt_txt, mime_type=m_type or "image/jpeg")
             return
+    if await try_handle_photo_batch_for_doc_studio(client, event, uid, sender, msgs, prompt_txt, user_states):
+        return
     is_vid, vid_prompt_en = await detect_photo_video_intent(prompt_txt)
     if is_vid:
         uname = getattr(sender, "username", None) if sender else None
@@ -1838,6 +1879,7 @@ async def necessary_task_handler(event):
     if await handle_academic_conversation_step(event, uid, state, user_states): return
     if await handle_docs_guard_conversation_step(event, uid, state, user_states): return
     if await handle_aicommunity_conversation_step(client, event, uid, state, user_states): return
+    if await handle_family_doc_conversation_step(client, event, uid, state, user_states): return
 
     if state == "antigravity_mode" and is_owner(uid):
         if event.message.voice:
