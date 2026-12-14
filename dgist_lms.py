@@ -77,6 +77,8 @@ def _ensure_tables():
     try:
         models.LmsAccount.__table__.create(bind=engine, checkfirst=True)
         models.LmsCoursePolicy.__table__.create(bind=engine, checkfirst=True)
+        models.LmsSharedPolicy.__table__.create(bind=engine, checkfirst=True)
+        models.LmsManualScore.__table__.create(bind=engine, checkfirst=True)
         _tables_ready = True
     except Exception as ex:
         print(f"[LMS] create tables warning: {ex}")
@@ -163,6 +165,8 @@ def delete_lms_account(uid: int):
     try:
         db.query(models.LmsAccount).filter_by(telegram_user_id=uid).delete()
         db.query(models.LmsCoursePolicy).filter_by(telegram_user_id=uid).delete()
+        db.query(models.LmsManualScore).filter_by(telegram_user_id=uid).delete()
+        # Общие системы оценивания курсов не удаляем — ими пользуются другие студенты
         db.commit()
     except Exception:
         db.rollback()
@@ -176,29 +180,45 @@ def delete_lms_account(uid: int):
 
 
 def load_policy(uid: int, course_id: str) -> dict | None:
+    """Система оценивания курса — общая для всех его студентов (lms_shared_policies)."""
     _ensure_tables()
     db = SessionLocal()
     try:
-        row = db.query(models.LmsCoursePolicy).filter_by(telegram_user_id=uid, course_id=course_id).first()
-        if not row or not row.policy_enc:
-            return None
-        try:
-            return json.loads(decrypt(row.policy_enc))
-        except Exception:
-            return None
+        row = db.query(models.LmsSharedPolicy).filter_by(course_id=course_id).first()
+        if row and row.policy_enc:
+            try:
+                return json.loads(decrypt(row.policy_enc))
+            except Exception:
+                return None
+        # Совместимость: политики, сохранённые до появления общей таблицы, переносим в общую
+        legacy = db.query(models.LmsCoursePolicy).filter_by(telegram_user_id=uid, course_id=course_id).first()
+        if legacy and legacy.policy_enc:
+            try:
+                policy = json.loads(decrypt(legacy.policy_enc))
+            except Exception:
+                return None
+            db.close()
+            save_policy(uid, course_id, policy)
+            return policy
+        return None
     finally:
         db.close()
 
 
-def save_policy(uid: int, course_id: str, policy: dict):
+def save_policy(uid: int, course_id: str, policy: dict, course_name: str | None = None):
     _ensure_tables()
     db = SessionLocal()
     try:
-        row = db.query(models.LmsCoursePolicy).filter_by(telegram_user_id=uid, course_id=course_id).first()
+        row = db.query(models.LmsSharedPolicy).filter_by(course_id=course_id).first()
         if not row:
-            row = models.LmsCoursePolicy(telegram_user_id=uid, course_id=course_id)
+            row = models.LmsSharedPolicy(course_id=course_id)
             db.add(row)
         row.policy_enc = encrypt(json.dumps(policy, ensure_ascii=False))
+        row.source = policy.get("source") or "syllabus"
+        if course_name:
+            row.course_name = course_name
+        if row.source == "manual":
+            row.contributed_by = uid
         row.updated_at = datetime.datetime.utcnow()
         db.commit()
     except Exception:
@@ -213,6 +233,56 @@ def set_class_stats(uid: int, course_id: str, mean: float | None, std: float | N
     policy["class_stats"] = {"mean": mean, "std": std, "note": note.strip(), "source": "manual"}
     save_policy(uid, course_id, policy)
     return policy
+
+
+# ── Баллы, вписанные студентом вручную (личные, зашифрованы) ──
+
+def load_manual_scores(uid: int, course_id: str) -> dict:
+    _ensure_tables()
+    db = SessionLocal()
+    try:
+        row = db.query(models.LmsManualScore).filter_by(telegram_user_id=uid, course_id=course_id).first()
+        if not row or not row.data_enc:
+            return {}
+        try:
+            return json.loads(decrypt(row.data_enc)) or {}
+        except Exception:
+            return {}
+    finally:
+        db.close()
+
+
+def set_manual_score(uid: int, course_id: str, item: str, score: float | None, possible: float | None = None, custom: bool = False) -> dict:
+    """score=None удаляет вписанный балл."""
+    _ensure_tables()
+    item = (item or "").strip()[:80]
+    if not item:
+        raise ValueError("пустое название работы")
+    db = SessionLocal()
+    try:
+        row = db.query(models.LmsManualScore).filter_by(telegram_user_id=uid, course_id=course_id).first()
+        if not row:
+            row = models.LmsManualScore(telegram_user_id=uid, course_id=course_id)
+            db.add(row)
+        data = {}
+        if row.data_enc:
+            try:
+                data = json.loads(decrypt(row.data_enc)) or {}
+            except Exception:
+                data = {}
+        if score is None:
+            data.pop(item, None)
+        else:
+            data[item] = {"score": float(score), "possible": float(possible) if possible else None, "custom": bool(custom)}
+        row.data_enc = encrypt(json.dumps(data, ensure_ascii=False))
+        row.updated_at = datetime.datetime.utcnow()
+        db.commit()
+        return data
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -531,7 +601,37 @@ def get_course_grades(uid: int, course_id: str, refresh: bool = False) -> list[d
         items.sort(key=lambda x: (x["calculated"], x["position"], x["name"]))
         return items
 
-    return _cached((uid, "grades", course_id), _fetch, refresh=refresh)
+    raw = _cached((uid, "grades", course_id), _fetch, refresh=refresh)
+    return merge_manual_scores(raw, load_manual_scores(uid, course_id))
+
+
+def merge_manual_scores(items: list[dict], manual: dict) -> list[dict]:
+    """Подставляет баллы, вписанные студентом, туда, где LMS оценки ещё нет; LMS всегда в приоритете."""
+    out = []
+    seen = set()
+    for g in items:
+        g = dict(g, manual=False)
+        key = g["name"]
+        seen.add(key.lower())
+        m = manual.get(key)
+        if m and not g["graded"] and not g["calculated"]:
+            g["score"] = m["score"]
+            g["possible"] = m.get("possible") or g["possible"] or 100.0
+            g["graded"] = True
+            g["manual"] = True
+        out.append(g)
+    extra_pos = max((g.get("position") or 0 for g in items), default=0) + 1
+    for name, m in manual.items():
+        if name.lower() in seen:
+            continue
+        out.append({
+            "name": name, "score": m["score"], "possible": m.get("possible") or 100.0, "text": None,
+            "graded": True, "exempt": False, "calculated": False, "due": None,
+            "position": extra_pos, "manual": True, "custom": True,
+        })
+        extra_pos += 1
+    out.sort(key=lambda x: (x["calculated"], x["position"], x["name"]))
+    return out
 
 
 def get_course_announcement_stats(uid: int, course_id: str) -> str:
@@ -737,6 +837,7 @@ def extract_course_policy(uid: int, course: dict, refresh: bool = False) -> dict
     existing = load_policy(uid, course["id"])
     if existing and existing.get("extracted_at") and not refresh:
         return existing
+    manual_found = bool(existing and existing.get("source") == "manual" and existing.get("found"))
 
     grades = get_course_grades(uid, course["id"])
     column_names = [g["name"] for g in grades if not g["calculated"]]
@@ -771,11 +872,50 @@ def extract_course_policy(uid: int, course: dict, refresh: bool = False) -> dict
         ).model_dump()
         policy["source_files"] = policy.get("source_files") or used
 
+    # Вписанную студентами систему оценивания не затираем, если в файлах ничего не нашлось
+    if manual_found and not policy.get("found"):
+        existing["checked_files"] = used
+        return existing
+
     policy["checked_files"] = used
+    policy["source"] = "syllabus"
     policy["extracted_at"] = datetime.datetime.utcnow().isoformat(timespec="seconds")
     if existing and existing.get("class_stats"):
         policy["class_stats"] = existing["class_stats"]
-    save_policy(uid, course["id"], policy)
+    save_policy(uid, course["id"], policy, course_name=course.get("name"))
+    return policy
+
+
+def save_manual_policy(uid: int, course: dict, text: str) -> dict:
+    """Разбирает систему оценивания, написанную студентом своими словами, и сохраняет её общей для курса."""
+    grades = get_course_grades(uid, course["id"])
+    column_names = [g["name"] for g in grades if not g["calculated"]]
+    prompt = (
+        f"Курс: {course['name']}\n"
+        f"Колонки журнала оценок: {json.dumps(column_names, ensure_ascii=False)}\n\n"
+        "Студент описал систему оценивания своими словами. Преобразуй её в структуру: компоненты с весами в процентах "
+        "(если веса в сумме не 100 — оставь как есть), сопоставь компоненты с колонками журнала (точные имена), "
+        "кёрв / относительное оценивание, шкалу букв, особые правила. Если студент чего-то не указал — оставь пустым / 'unknown', "
+        "не выдумывай. found=true, если указан хотя бы один компонент с весом.\n\n"
+        f"ТЕКСТ СТУДЕНТА:\n{text[:3000]}"
+    )
+    policy = _gemini_structured(
+        prompt, GradingPolicy, "Ты аккуратно переводишь описание системы оценивания курса в структуру. Пояснения — по-русски."
+    ).model_dump()
+    if not policy.get("components"):
+        raise LmsError("не поняла веса компонентов — напиши, например: «Midterm 30, Final 40, Quizzes 20, HW 10, кёрв есть»")
+    existing = load_policy(uid, course["id"]) or {}
+    policy.update({
+        "found": True,
+        "source": "manual",
+        "source_files": ["вписано студентами вручную"],
+        "manual_text": text[:3000],
+        "extracted_at": datetime.datetime.utcnow().isoformat(timespec="seconds"),
+        "checked_files": existing.get("checked_files") or [],
+    })
+    if existing.get("class_stats"):
+        policy["class_stats"] = existing["class_stats"]
+    save_policy(uid, course["id"], policy, course_name=course.get("name"))
     return policy
 
 
@@ -787,6 +927,33 @@ def _pct(g: dict) -> float | None:
     if not g["graded"] or not g["possible"]:
         return None
     return max(0.0, g["score"] / g["possible"] * 100.0)
+
+
+_COMPONENT_SYNONYMS = {
+    "midterm": ("midterm", "mid-term", "mid term", "중간"),
+    "final": ("final", "기말"),
+    "quiz": ("quiz", "퀴즈"),
+    "homework": ("homework", "hw", "assignment", "과제", "problem set", "pset"),
+    "attendance": ("attendance", "출석"),
+    "project": ("project", "프로젝트", "term project"),
+    "lab": ("lab", "실험", "report"),
+    "presentation": ("presentation", "발표"),
+    "participation": ("participation", "참여"),
+}
+
+
+def _concepts(text: str) -> set[str]:
+    t = (text or "").lower()
+    return {k for k, words in _COMPONENT_SYNONYMS.items() if any(w in t for w in words)}
+
+
+def _guess_component(item_name: str, comps: list[dict]) -> int | None:
+    """Сопоставляет работу компоненту по смыслу названия (Quiz-3 → Quizzes, Final → Final exam)."""
+    ic = _concepts(item_name)
+    if not ic:
+        return None
+    hits = [i for i, c in enumerate(comps) if ic & _concepts(c.get("name") or "")]
+    return hits[0] if len(hits) == 1 else None
 
 
 def compute_course_standing(grades: list[dict], policy: dict | None) -> dict:
@@ -808,14 +975,27 @@ def compute_course_standing(grades: list[dict], policy: dict | None) -> dict:
         return result
 
     by_name = {g["name"].strip().lower(): g for g in raw}
+    mapped = {
+        i: [by_name[n.strip().lower()] for n in (c.get("gradebook_columns") or []) if (n or "").strip().lower() in by_name]
+        for i, c in enumerate(comps)
+    }
+    # Работы, не привязанные ни к одному компоненту (новые колонки, вписанные вручную) — пробуем по названию
+    taken = {g["name"].lower() for cols in mapped.values() for g in cols}
+    for g in raw:
+        if g["name"].lower() in taken:
+            continue
+        i = _guess_component(g["name"], comps)
+        if i is not None:
+            mapped[i].append(g)
+            taken.add(g["name"].lower())
+
     used_names = set()
     w_sum = 0.0
     w_graded = 0.0
     acc = 0.0
-    for c in comps:
+    for i, c in enumerate(comps):
         w = float(c.get("weight_percent") or 0)
-        cols = [by_name.get((n or "").strip().lower()) for n in c.get("gradebook_columns") or []]
-        cols = [g for g in cols if g]
+        cols = mapped[i]
         used_names.update(g["name"].lower() for g in cols)
         pcts = sorted(p for p in (_pct(g) for g in cols) if p is not None)
         drop = int(c.get("drop_lowest") or 0)
@@ -864,7 +1044,10 @@ def build_forecast(uid: int, courses: list[dict]) -> GradeForecast:
             "course": c["short"],
             "korean_name": c["korean"],
             "grades": [
-                {"item": g["name"], "score": g["score"], "possible": g["possible"], "graded": g["graded"], "calculated_total": g["calculated"]}
+                {
+                    "item": g["name"], "score": g["score"], "possible": g["possible"], "graded": g["graded"],
+                    "calculated_total": g["calculated"], "entered_by_student": g.get("manual", False),
+                }
                 for g in grades
             ],
             "grading_policy": {k: policy.get(k) for k in ("found", "components", "grading_type", "curve", "curve_details", "letter_cutoffs", "other_rules", "confidence")},
@@ -881,6 +1064,7 @@ def build_forecast(uid: int, courses: list[dict]) -> GradeForecast:
         "- Если есть кёрв/상대평가, оценивай по положению относительно среднего класса: используй class_stats или цифры из объявлений (mean/σ → z-score). "
         "Без статистики класса говори об этом прямо и снижай уверенность.\n"
         "- Если есть шкала (letter_cutoffs) и абсолютное оценивание — применяй её.\n"
+        "- entered_by_student=true — балл, который студент вписал сам (в LMS ещё не выставлен): учитывай его как настоящий.\n"
         "- Не выдумывай данные; будь честной и конкретной. Курсы без оценок — с низкой уверенностью.\n\n"
         f"ДАННЫЕ:\n{json.dumps(payload, ensure_ascii=False)}"
     )

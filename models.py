@@ -380,3 +380,63 @@ class LmsCoursePolicy(Base):
     course_id = Column(String, index=True)             # id курса Blackboard, например _23068_1
     policy_enc = Column(Text, nullable=True)           # зашифрованный JSON: компоненты, веса, кёрв, шкала, статистика класса
     updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class FamilyDocUser(Base):
+    """Список пользователей (мама / семья / VIP), которым доступна Студия документов (PDF/Word/кроссворды)."""
+    __tablename__ = "family_doc_users"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    username = Column(String, unique=True, index=True, nullable=True)  # нижний регистр без @
+    telegram_user_id = Column(BigInteger, unique=True, index=True, nullable=True)
+    label = Column(String, nullable=True)
+    preferred_lang = Column(String, default="kk", nullable=True)
+    added_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class FamilyDocument(Base):
+    """Сохранённый документ Студии (с исходным HTML/JSON и снапшотом для итеративных правок и отмены)."""
+    __tablename__ = "family_documents"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    doc_id = Column(String, unique=True, index=True, nullable=False)
+    telegram_user_id = Column(BigInteger, index=True, nullable=False)
+    chat_id = Column(BigInteger, nullable=True)
+    version = Column(Integer, default=1)
+    title = Column(String, nullable=True)
+    filename_base = Column(String, nullable=True)
+    language = Column(String, default="kk")       # kk | ru | en
+    doc_kind = Column(String, default="general")  # crossword | worksheet | lesson_plan | test | general
+    current_format = Column(String, default="pdf")  # pdf | docx
+    page_count = Column(Integer, default=1)
+    source_html = Column(Text, nullable=True)
+    structured_json = Column(Text, nullable=True)
+    prev_snapshot_json = Column(Text, nullable=True)
+    edit_history_json = Column(Text, default="[]")
+    last_message_id = Column(BigInteger, index=True, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+
+
+class LmsSharedPolicy(Base):
+    """Общая для всех студентов курса система оценивания (из силлабуса или вписанная вручную)."""
+    __tablename__ = "lms_shared_policies"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    course_id = Column(String, unique=True, index=True)  # id курса Blackboard (одинаковый у всех студентов секции)
+    course_name = Column(String, nullable=True)
+    policy_enc = Column(Text, nullable=True)             # зашифрованный JSON системы оценивания + статистика класса
+    source = Column(String, default="syllabus")          # syllabus | manual
+    contributed_by = Column(BigInteger, nullable=True)   # кто последним вписал вручную
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class LmsManualScore(Base):
+    """Баллы, которые студент вписал сам (ещё не выставлены в LMS). Личные, JSON зашифрован."""
+    __tablename__ = "lms_manual_scores"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id = Column(BigInteger, index=True)
+    course_id = Column(String, index=True)
+    data_enc = Column(Text, nullable=True)  # {"Final": {"score": 78, "possible": 100, "custom": false}}
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)

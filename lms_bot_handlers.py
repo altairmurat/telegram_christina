@@ -129,8 +129,11 @@ def _policy_lines(policy: dict | None, standing: dict) -> list[str]:
         return ["📄 <i>Систему оценивания ещё не читала — нажми «Прочитать силлабус».</i>"]
     if not policy.get("found"):
         checked = ", ".join(policy.get("checked_files") or []) or "подходящих файлов нет"
-        return [f"📄 <i>В материалах не нашла системы оценивания (смотрела: {esc(checked)}).</i>"]
-    out = ["<b>По силлабусу</b>"]
+        return [
+            f"📄 <i>В материалах не нашла системы оценивания (смотрела: {esc(checked)}).</i>",
+            "✏️ Впиши её сама — нажми «Вписать систему оценивания». Она сохранится для всех студентов этого курса.",
+        ]
+    out = ["<b>Система оценивания</b>" + (" <i>(вписана студентами)</i>" if policy.get("source") == "manual" else "")]
     comp_stats = {c["name"]: c for c in standing.get("components", [])}
     for comp in policy.get("components") or []:
         cs = comp_stats.get(comp.get("name")) or {}
@@ -170,7 +173,8 @@ def build_course_detail(uid: int, course_id: str) -> tuple[str, list]:
                 lines.append(f"➖ {esc(g['name'])} — освобождён(а)")
             elif g["graded"]:
                 pct = f" · {_fmt_num(round(g['score'] / g['possible'] * 100, 1))}%" if g["possible"] else ""
-                lines.append(f"✅ {esc(g['name'])} — {_fmt_num(g['score'])}/{_fmt_num(g['possible'])}{pct}")
+                mark, note = ("✍️", " <i>(вписано тобой)</i>") if g.get("manual") else ("✅", "")
+                lines.append(f"{mark} {esc(g['name'])} — {_fmt_num(g['score'])}/{_fmt_num(g['possible'])}{pct}{note}")
             else:
                 lines.append(f"⏳ {esc(g['name'])} — нет оценки")
     else:
@@ -189,13 +193,44 @@ def build_course_detail(uid: int, course_id: str) -> tuple[str, list]:
     if len(text) > 3900:
         text = text[:3880] + "\n…"
     read_label = "📄 Перечитать силлабус" if policy and policy.get("extracted_at") else "📄 Прочитать силлабус"
+    edit_label = "✏️ Исправить грейдинг" if policy and policy.get("found") else "✏️ Вписать грейдинг"
     term_key = _term_key(course["term"])
     btns = [
-        [Button.inline("🔮 Прогноз по курсу", f"lms:fc:{course_id}".encode()), Button.inline(read_label, f"lms:rp:{course_id}".encode())],
+        [Button.inline("🔮 Прогноз по курсу", f"lms:fc:{course_id}".encode()), Button.inline("✍️ Вписать балл", f"lms:ms:{course_id}".encode())],
+        [Button.inline(edit_label, f"lms:ep:{course_id}".encode()), Button.inline(read_label, f"lms:rp:{course_id}".encode())],
         [Button.inline("👥 Среднее и σ класса", f"lms:s:{course_id}".encode())],
         [Button.inline("⬅️ К списку курсов", f"lms:g:{term_key}".encode())],
     ]
     return text, btns
+
+
+def _work_items(uid: int, course_id: str) -> list[dict]:
+    return [g for g in lms.get_course_grades(uid, course_id) if not g["calculated"]]
+
+
+def build_score_picker(uid: int, course_id: str) -> tuple[str, list]:
+    items = _work_items(uid, course_id)
+    candidates = [(i, g) for i, g in enumerate(items) if (not g["graded"] or g.get("manual")) and not g["exempt"]]
+    lines = [
+        "✍️ <b>Вписать свой балл</b>",
+        "",
+        "Если оценки ещё нет в LMS, но ты её знаешь — впиши, и я учту её в расчёте и прогнозе. "
+        "Это видишь только ты; когда в LMS появится настоящая оценка, возьму её.",
+    ]
+    btns, row = [], []
+    for i, g in candidates[:16]:
+        label = f"{'✍️' if g.get('manual') else '⏳'} {g['name'][:26]}"
+        row.append(Button.inline(label, f"lms:mi:{course_id}|{i}".encode()))
+        if len(row) == 2:
+            btns.append(row)
+            row = []
+    if row:
+        btns.append(row)
+    if not candidates:
+        lines.append("\n<i>Все работы из журнала уже оценены — можно добавить свою.</i>")
+    btns.append([Button.inline("➕ Другая работа", f"lms:mc:{course_id}".encode())])
+    btns.append([Button.inline("⬅️ К курсу", f"lms:c:{course_id}".encode())])
+    return "\n".join(lines), btns
 
 
 def build_policies_overview(uid: int, term: str) -> tuple[str, list]:
@@ -221,7 +256,7 @@ def build_policies_overview(uid: int, term: str) -> tuple[str, list]:
     return "\n".join(lines), btns
 
 
-def format_forecast(fc, title: str, term_key: str = "") -> tuple[str, list]:
+def format_forecast(fc, title: str, term_key: str = "", missing: list[dict] | None = None) -> tuple[str, list]:
     lines = [f"🔮 <b>Прогноз грейдов · {esc(title)}</b>", ""]
     for c in fc.courses:
         lines.append(f"<b>{esc(c.course)}</b> — <b>{esc(c.expected_grade)}</b> <i>({esc(c.grade_range)})</i>")
@@ -232,10 +267,15 @@ def format_forecast(fc, title: str, term_key: str = "") -> tuple[str, list]:
         lines.append("")
     lines.append(f"📈 {esc(fc.overall)}")
     lines.append("\n<i>Это прикидка по текущим оценкам, а не гарантия. Если знаешь среднее и σ класса — добавь их в карточке курса, прогноз станет точнее.</i>")
+    btns = []
+    if missing:
+        names = ", ".join(c["short"] for c in missing)
+        lines.append(f"\n✏️ Для курсов без системы оценивания (<b>{esc(names)}</b>) прогноз грубее — впиши грейдинг, и он сохранится для всех студентов курса.")
+        btns.extend([Button.inline(f"✏️ {c['short'][:30]}", f"lms:ep:{c['id']}".encode())] for c in missing[:4])
     text = "\n".join(lines)
     if len(text) > 4000:
         text = text[:3980] + "\n…"
-    btns = [[Button.inline("📊 Оценки", f"lms:g:{term_key}".encode()), Button.inline("⬅️ Меню LMS", b"lms:hub")]]
+    btns.append([Button.inline("📊 Оценки", f"lms:g:{term_key}".encode()), Button.inline("⬅️ Меню LMS", b"lms:hub")])
     return text, btns
 
 
@@ -323,7 +363,12 @@ async def run_lms_forecast(event, uid: int, course_hint: str = "", term_key: str
         await _ensure_policies(uid, targets, st)
         await st.edit("🧮 Считаю прогноз…")
         fc = await asyncio.to_thread(lms.build_forecast, uid, targets)
-        txt, btns = format_forecast(fc, title, _term_key(term))
+        missing = []
+        for c in targets:
+            p = await asyncio.to_thread(lms.load_policy, uid, c["id"])
+            if not (p and p.get("found")):
+                missing.append(c)
+        txt, btns = format_forecast(fc, title, _term_key(term), missing)
         await st.edit(txt, parse_mode="html", buttons=btns, link_preview=False)
     except Exception as ex:
         traceback.print_exc()
@@ -412,9 +457,85 @@ async def _finish_connect(event, uid: int, username: str, password: str, user_st
 # ─────────────────────────────────────────────────────────────────────────────
 
 _NUM_RX = re.compile(r"-?\d+(?:[.,]\d+)?")
+_CLEAR_WORDS = ("-", "—", "сброс", "reset", "удалить", "delete")
+_SCORE_RX = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:(?:/|из|of|out of)\s*(\d+(?:[.,]\d+)?))?\s*(%)?", re.I)
+
+
+def _parse_score(txt: str) -> tuple[float, float | None] | None:
+    """'78' → (78, None); '17/20', '17 из 20' → (17, 20); '85%' → (85, 100)."""
+    m = _SCORE_RX.search(txt or "")
+    if not m:
+        return None
+    score = float(m.group(1).replace(",", "."))
+    possible = float(m.group(2).replace(",", ".")) if m.group(2) else (100.0 if m.group(3) else None)
+    if possible is not None and (possible <= 0 or score > possible * 1.5):
+        return None
+    return score, possible
+
+
+async def _course_by_id(uid: int, course_id: str) -> dict | None:
+    courses = await asyncio.to_thread(lms.list_courses, uid)
+    return next((c for c in courses if c["id"] == course_id), None)
 
 
 async def handle_lms_conversation_step(event, uid: int, state, user_states: dict) -> bool:
+    if isinstance(state, tuple) and state and state[0] == "lms_wait_policy":
+        course_id = state[1]
+        txt = (event.raw_text or "").strip()
+        if not txt or txt.startswith("/"):
+            await event.reply("Опиши систему оценивания текстом (или /cancel).")
+            return True
+        course = await _course_by_id(uid, course_id)
+        if not course:
+            user_states.pop(uid, None)
+            await event.reply("Курс не найден — открой его заново через /grades")
+            return True
+        st = await event.reply("🧠 Разбираю систему оценивания…")
+        try:
+            await asyncio.to_thread(lms.save_manual_policy, uid, course, txt)
+        except Exception as ex:
+            await st.edit(f"❌ {esc(str(ex)[:300])}\n\nПопробуй ещё раз или /cancel", parse_mode="html")
+            return True
+        user_states.pop(uid, None)
+        await st.edit("✅ Сохранила! Теперь эта система оценивания видна всем студентам курса.")
+        await _show(event, build_course_detail, uid, course_id)
+        return True
+
+    if isinstance(state, tuple) and state and state[0] == "lms_wait_score":
+        course_id, item, default_possible = state[1], state[2], state[3]
+        txt = (event.raw_text or "").strip()
+        if txt.lower() in _CLEAR_WORDS:
+            await asyncio.to_thread(lms.set_manual_score, uid, course_id, item, None)
+            user_states.pop(uid, None)
+            await event.reply(f"🗑 Убрала вписанный балл за «{item}».")
+            await _show(event, build_course_detail, uid, course_id)
+            return True
+        parsed = _parse_score(txt)
+        if not parsed:
+            await event.reply("Не поняла балл. Пришли, например: <code>78</code>, <code>17/20</code> или <code>85%</code> (или /cancel)", parse_mode="html")
+            return True
+        score, possible = parsed
+        possible = possible or default_possible or 100.0
+        await asyncio.to_thread(lms.set_manual_score, uid, course_id, item, score, possible)
+        user_states.pop(uid, None)
+        await _show(event, build_course_detail, uid, course_id)
+        return True
+
+    if isinstance(state, tuple) and state and state[0] == "lms_wait_custom":
+        course_id = state[1]
+        txt = (event.raw_text or "").strip()
+        m = re.match(r"^(.*?\D)\s*[:—–-]?\s*(\d+(?:[.,]\d+)?\s*(?:(?:/|из|of)\s*\d+(?:[.,]\d+)?)?\s*%?)\s*$", txt, re.I)
+        parsed = _parse_score(m.group(2)) if m else None
+        name = m.group(1).strip(" :—–-") if m else ""
+        if not parsed or not name:
+            await event.reply("Пришли так: <code>Final 78/100</code> или <code>Quiz-6 9 из 10</code> (или /cancel)", parse_mode="html")
+            return True
+        score, possible = parsed
+        await asyncio.to_thread(lms.set_manual_score, uid, course_id, name, score, possible or 100.0, True)
+        user_states.pop(uid, None)
+        await _show(event, build_course_detail, uid, course_id)
+        return True
+
     if state == "lms_wait_username":
         username = (event.raw_text or "").strip()
         if not username or username.startswith("/"):
@@ -550,6 +671,48 @@ def register_lms_handlers(client, user_states: dict):
                 msg = await event.get_message()
                 await _ensure_policies(uid, [course], msg, force=True)
             return await _show(event, build_course_detail, uid, arg, edit=True)
+        if action == "ep":
+            await event.answer()
+            policy = await asyncio.to_thread(lms.load_policy, uid, arg)
+            course = await _course_by_id(uid, arg)
+            user_states[uid] = ("lms_wait_policy", arg)
+            current = ""
+            if policy and policy.get("found"):
+                comps = ", ".join(f"{x.get('name')} {_fmt_num(float(x.get('weight_percent') or 0))}%" for x in policy.get("components") or [])
+                current = f"\n\nСейчас: <i>{esc(comps)}</i>"
+            return await event.respond(
+                f"✏️ <b>Система оценивания · {esc(course['short'] if course else arg)}</b>\n\n"
+                "Напиши своими словами, как считается итог: компоненты и веса, есть ли кёрв, шкала. Например:\n"
+                "<code>Midterm 30, Final 40, квизы 20 (лучшие 5 из 7), домашки 10. Кёрв есть, A — топ 30%.</code>\n\n"
+                "Сохраню её <b>для всех студентов этого курса</b>. Отмена — /cancel" + current,
+                parse_mode="html",
+            )
+        if action == "ms":
+            await event.answer()
+            return await _show(event, build_score_picker, uid, arg, edit=True)
+        if action == "mi":
+            course_id, _, idx = arg.partition("|")
+            items = await asyncio.to_thread(_work_items, uid, course_id)
+            try:
+                item = items[int(idx)]
+            except (ValueError, IndexError):
+                return await event.answer("Список устарел — открой заново", alert=True)
+            await event.answer()
+            user_states[uid] = ("lms_wait_score", course_id, item["name"], item.get("possible"))
+            out_of = f" из {_fmt_num(item['possible'])}" if item.get("possible") else ""
+            return await event.respond(
+                f"✍️ Сколько баллов за <b>{esc(item['name'])}</b>{out_of}?\n"
+                "Например: <code>78</code>, <code>17/20</code> или <code>85%</code>. Убрать вписанный балл — <code>-</code>, отмена — /cancel",
+                parse_mode="html",
+            )
+        if action == "mc":
+            await event.answer()
+            user_states[uid] = ("lms_wait_custom", arg)
+            return await event.respond(
+                "➕ Напиши название работы и балл, например: <code>Final 78/100</code> или <code>Quiz-8 9 из 10</code>.\n"
+                "Отмена — /cancel",
+                parse_mode="html",
+            )
         if action == "s":
             await event.answer()
             user_states[uid] = ("lms_wait_stats", arg)
