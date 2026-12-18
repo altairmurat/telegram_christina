@@ -47,7 +47,17 @@ HEADERS_BASE = {
     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
 }
 
-gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+gemini_client = (
+    genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options=types.HttpOptions(
+            timeout=20_000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
+    if GEMINI_API_KEY
+    else None
+)
 
 
 class EverytimeAuthError(Exception):
@@ -431,7 +441,7 @@ def translate_articles_word_for_word(articles: list[dict], cached_posts: dict | 
     batch_size = 8
     env_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     models_to_try = []
-    for m in ("gemini-3.8-flash", env_model, "gemini-3.5-flash-lite"):
+    for m in (env_model, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"):
         if m and m not in models_to_try:
             models_to_try.append(m)
 

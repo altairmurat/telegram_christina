@@ -15,14 +15,17 @@ dgist_lms.py
 """
 
 import datetime
+import hashlib
 import html as _html
 import io
 import json
+import math
 import os
 import re
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin
 
 import requests
@@ -46,7 +49,20 @@ MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024
 MAX_SYLLABUS_FILES = 3
 CACHE_TTL_SEC = 10 * 60
 
-_genai_client = genai.Client(api_key=GEMINI_API_KEY)
+_genai_client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(
+        timeout=18_000,
+        retry_options=types.HttpRetryOptions(attempts=1),
+    ),
+)
+_genai_pdf_client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(
+        timeout=28_000,
+        retry_options=types.HttpRetryOptions(attempts=1),
+    ),
+)
 _sessions: dict[int, requests.Session] = {}
 _sessions_lock = threading.Lock()
 _user_locks: dict[int, threading.Lock] = {}
@@ -860,29 +876,51 @@ def _download_parts(uid: int, course_id: str, item: dict) -> tuple[list, str]:
     return parts, title
 
 
-def _gemini_structured(contents, schema, system: str):
+# Быстрые модели без «зависающего» глубокого thinking: сначала лёгкие ~1–3 сек, затем Gemini 4 Hydrogen (low)
+_FAST_MODELS_AND_THINKING: tuple[tuple[str, str | None], ...] = (
+    ("gemini-3.5-flash-lite", "minimal"),
+    ("gemini-3.1-flash-lite", "minimal"),
+    ("gemini-4-hydrogen", "low"),
+    ("gemini-3.8-flash", None),
+)
+
+
+def _model_candidates() -> list[tuple[str, str | None]]:
+    env_m = (os.getenv("GEMINI_MODEL") or "").strip()
+    out: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
+    if env_m:
+        lvl = "minimal" if "lite" in env_m else ("low" if "gemini-4" in env_m else None)
+        out.append((env_m, lvl))
+        seen.add(env_m)
+    for m, lvl in _FAST_MODELS_AND_THINKING:
+        if m not in seen:
+            out.append((m, lvl))
+            seen.add(m)
+    return out
+
+
+def _gemini_structured(contents, schema, system: str, *, heavy_input: bool = False):
+    client_to_use = _genai_pdf_client if heavy_input else _genai_client
     errors = []
-    for model in dict.fromkeys(m for m in ("gemini-3.5-flash", os.getenv("GEMINI_MODEL"), "gemini-3.8-flash", "gemini-3.5-flash-lite") if m):
-        for attempt in range(2):
-            try:
-                res = _genai_client.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system,
-                        response_mime_type="application/json",
-                        response_schema=schema,
-                        temperature=0.1,
-                    ),
-                )
-                return schema.model_validate_json(res.text or "{}")
-            except Exception as e:
-                msg = str(e)
-                if attempt == 0 and (msg.startswith("503") or msg.startswith("429")):
-                    time.sleep(6)
-                    continue
-                errors.append(f"{model}: {msg[:160]}")
-                break
+    for model, thinking_lvl in _model_candidates():
+        try:
+            cfg_kwargs = dict(
+                system_instruction=system,
+                response_mime_type="application/json",
+                response_schema=schema,
+                temperature=0.1,
+            )
+            if thinking_lvl:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_lvl)
+            res = client_to_use.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+            return schema.model_validate_json(res.text or "{}")
+        except Exception as e:
+            errors.append(f"{model}: {str(e)[:140]}")
     raise LmsError("Gemini не ответил: " + " | ".join(errors))
 
 
@@ -923,6 +961,7 @@ def extract_course_policy(uid: int, course: dict, refresh: bool = False) -> dict
             contents,
             GradingPolicy,
             "Ты аккуратно извлекаешь систему оценивания университетского курса из документов. Пиши пояснения по-русски.",
+            heavy_input=True,
         ).model_dump()
         policy["source_files"] = policy.get("source_files") or used
 
@@ -1104,55 +1143,328 @@ def compute_course_standing(grades: list[dict], policy: dict | None) -> dict:
     return result
 
 
+_DGIST_LADDER: tuple[tuple[str, float, float], ...] = (
+    ("A+", 95.0, 4.3),
+    ("A0", 90.0, 4.0),
+    ("A-", 85.0, 3.7),
+    ("B+", 80.0, 3.3),
+    ("B0", 75.0, 3.0),
+    ("B-", 70.0, 2.7),
+    ("C+", 65.0, 2.3),
+    ("C0", 60.0, 2.0),
+    ("C-", 55.0, 1.7),
+    ("D+", 50.0, 1.3),
+    ("D0", 45.0, 1.0),
+    ("D-", 40.0, 0.7),
+    ("F", 0.0, 0.0),
+)
+_GPA_BY_LETTER = {g: gpa for g, _, gpa in _DGIST_LADDER}
+_LETTER_ORDER = [g for g, _, _ in _DGIST_LADDER]
+
+
+def _parse_custom_cutoffs(cutoffs_str: str | None) -> list[tuple[str, float, float]]:
+    if not cutoffs_str:
+        return list(_DGIST_LADDER)
+    found: dict[str, float] = {}
+    for m in re.finditer(r"\b([ABCD][+\-0]?|F)\s*(?:[≥>=:~—–\-]+|от|from)?\s*(\d{1,3}(?:[.,]\d+)?)", cutoffs_str, re.I):
+        raw_g = m.group(1).upper()
+        if raw_g in ("A", "B", "C", "D"):
+            raw_g += "0"
+        val = float(m.group(2).replace(",", "."))
+        if raw_g in _GPA_BY_LETTER and 0.0 <= val <= 100.0:
+            found[raw_g] = val
+    if len(found) < 3:
+        return list(_DGIST_LADDER)
+    parsed = sorted(((g, cut, _GPA_BY_LETTER[g]) for g, cut in found.items()), key=lambda x: (-x[1], _LETTER_ORDER.index(x[0])))
+    if parsed[-1][0] != "F":
+        parsed.append(("F", 0.0, 0.0))
+    return parsed
+
+
+def _grade_from_curve(z: float | None, diff: float | None, curve_details: str = "") -> tuple[str, float | None]:
+    """Оценка по относительному кёрву DGIST (обычно A ≤ 30%, A+B ≤ 70%) по z-score или разнице со средним."""
+    a_cap, ab_cap = 30.0, 70.0
+    m_a = re.search(r"\bA\b[^0-9%]{0,15}(\d{2})\s*%", curve_details or "")
+    if m_a:
+        v = float(m_a.group(1))
+        if 15.0 <= v <= 60.0:
+            a_cap = v
+            ab_cap = max(a_cap + 25.0, 70.0)
+    if z is not None:
+        top_pct = round((1.0 - 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))) * 100.0, 1)
+        if top_pct <= a_cap * 0.35:
+            return "A+", top_pct
+        if top_pct <= a_cap * 0.70:
+            return "A0", top_pct
+        if top_pct <= a_cap:
+            return "A-", top_pct
+        if top_pct <= a_cap + (ab_cap - a_cap) * 0.35:
+            return "B+", top_pct
+        if top_pct <= a_cap + (ab_cap - a_cap) * 0.70:
+            return "B0", top_pct
+        if top_pct <= ab_cap:
+            return "B-", top_pct
+        if top_pct <= 83.0:
+            return "C+", top_pct
+        if top_pct <= 92.0:
+            return "C0", top_pct
+        return "C-", top_pct
+    if diff is not None:
+        if diff >= 14:
+            return "A+", None
+        if diff >= 8:
+            return "A0", None
+        if diff >= 4:
+            return "A-", None
+        if diff >= 0:
+            return "B+", None
+        if diff >= -5:
+            return "B0", None
+        if diff >= -10:
+            return "B-", None
+        return "C+", None
+    return "B+", None
+
+
+def compute_course_math_forecast(course_short: str, grades: list[dict], policy: dict | None) -> dict:
+    """
+    Быстрый детерминированный расчёт прогноза (<1 мс):
+    считает текущий %, оставшийся вес, z-score/перцентиль, базовый грейд, диапазон и сколько % нужно набрать на остатке.
+    """
+    policy = policy or {}
+    standing = compute_course_standing(grades, policy)
+    weighted = standing.get("weighted_percent")
+    points = standing.get("points_percent")
+    cur_pct = weighted if weighted is not None else points
+
+    if weighted is not None:
+        covered = float(standing.get("weight_covered") or 0.0)
+    elif standing.get("total_count"):
+        covered = round(standing["graded_count"] / standing["total_count"] * 100.0, 0)
+    else:
+        covered = 0.0
+    covered = min(100.0, max(0.0, covered))
+    rem_weight = round(max(0.0, 100.0 - covered), 1)
+
+    ungraded_comps = [c["name"] for c in standing.get("components", []) if c.get("avg_percent") is None and (c.get("weight") or 0) > 0]
+    ungraded_items = [g["name"] for g in grades if not g["graded"] and not g["calculated"] and not g["exempt"]]
+    rem_label = ", ".join((ungraded_comps or ungraded_items)[:3]) or "оставшихся работах"
+
+    ladder = _parse_custom_cutoffs(policy.get("letter_cutoffs"))
+    is_curve = policy.get("curve") == "yes" or policy.get("grading_type") == "relative"
+    stats = policy.get("class_stats") or {}
+    mean = _num(stats.get("mean"))
+    std = _num(stats.get("std"))
+    z_score = round((cur_pct - mean) / std, 2) if (cur_pct is not None and mean is not None and std and std > 0) else None
+    diff_mean = round(cur_pct - mean, 1) if (cur_pct is not None and mean is not None) else None
+
+    top_pct = None
+    if cur_pct is None:
+        base_grade = "B+"
+        grade_range = "B0 – A0"
+        confidence = "низкая"
+        needed_hint = ""
+        math_reason = "В журнале пока нет оцененных работ — ориентир по медианному грейду курса."
+    else:
+        if is_curve and mean is not None:
+            base_grade, top_pct = _grade_from_curve(z_score, diff_mean, policy.get("curve_details") or "")
+        elif is_curve and not policy.get("letter_cutoffs"):
+            # В STEM-курсах DGIST с кёрвом (상대평가: A ≤ 30%, A+B ≤ 70%) среднее экзаменов часто 45–65%,
+            # поэтому абсолютная шкала (48% -> D0) грубо ошибается, пока среднее класса не взято из объявлений
+            if cur_pct >= 88:
+                base_grade = "A+"
+            elif cur_pct >= 80:
+                base_grade = "A0"
+            elif cur_pct >= 72:
+                base_grade = "A-"
+            elif cur_pct >= 62:
+                base_grade = "B+"
+            elif cur_pct >= 48:
+                base_grade = "B0"
+            elif cur_pct >= 35:
+                base_grade = "B-"
+            else:
+                base_grade = "C+"
+        else:
+            base_grade = next((g for g, cut, _ in ladder if cur_pct >= cut), "F")
+
+        idx = _LETTER_ORDER.index(base_grade) if base_grade in _LETTER_ORDER else 4
+        has_anchor = (not is_curve) or (mean is not None)
+        if covered >= 75 and has_anchor:
+            confidence, span = "высокая", 1
+        elif covered >= 40:
+            confidence, span = ("средняя" if has_anchor or covered >= 60 else "низкая"), (1 if covered >= 70 else 2)
+        else:
+            confidence, span = "низкая", 2
+        hi_idx = max(0, idx - span)
+        lo_idx = min(len(_LETTER_ORDER) - 2, idx + span)
+        grade_range = f"{_LETTER_ORDER[lo_idx]} – {_LETTER_ORDER[hi_idx]}"
+
+        # Точный расчёт: сколько % нужно набрать на оставшемся весе для следующего грейда (только когда есть явная абсолютная шкала)
+        needed_hint = ""
+        ladder_letters = [g for g, _, _ in ladder]
+        if rem_weight >= 2.0 and (not is_curve or policy.get("letter_cutoffs")) and base_grade in ladder_letters:
+            l_idx = ladder_letters.index(base_grade)
+            cur_cut = ladder[l_idx][1]
+            max_final = round((cur_pct * covered + 100.0 * rem_weight) / 100.0, 1)
+            if l_idx > 0:
+                next_g, next_cut, _ = ladder[l_idx - 1]
+                need = round((next_cut * 100.0 - cur_pct * covered) / rem_weight, 1)
+                if 0.0 < need <= 100.0:
+                    needed_hint = f"Для {next_g} (≥{next_cut:g}%) нужно ~{need}% на оставшихся {rem_weight:g}% веса ({rem_label})."
+                elif need > 100.0:
+                    keep = round(max(0.0, (cur_cut * 100.0 - cur_pct * covered) / rem_weight), 1)
+                    needed_hint = f"Максимум при 100% за остаток — {max_final}%; для удержания {base_grade} нужно ~{keep}% на {rem_label}."
+            else:
+                keep = round(max(0.0, (cur_cut * 100.0 - cur_pct * covered) / rem_weight), 1)
+                needed_hint = f"Чтобы удержать {base_grade} (≥{cur_cut:g}%), достаточно ~{keep}% на оставшихся {rem_weight:g}% веса ({rem_label})."
+
+        basis = f"по весам силлабуса ({int(covered)}% веса оценено)" if weighted is not None else f"по сумме баллов ({standing['graded_count']}/{standing['total_count']} работ)"
+        curve_note = ""
+        if z_score is not None and top_pct is not None:
+            curve_note = f" Относительно класса: z={z_score:+.2f} (~топ {top_pct}%)."
+        elif is_curve and mean is None:
+            curve_note = " Курс с кёрвом, но среднее класса пока не указано."
+        math_reason = f"Сейчас {cur_pct}% {basis}.{curve_note}"
+
+    return {
+        "course": course_short,
+        "current_percent": cur_pct,
+        "weight_covered": covered,
+        "remaining_weight": rem_weight,
+        "remaining_work": rem_label,
+        "z_score": z_score,
+        "top_percent_est": top_pct,
+        "baseline_grade": base_grade,
+        "baseline_range": grade_range,
+        "baseline_confidence": confidence,
+        "gpa_points": _GPA_BY_LETTER.get(base_grade, 3.0),
+        "needed_hint": needed_hint,
+        "math_reasoning": math_reason,
+        "standing": standing,
+    }
+
+
 class CourseForecast(BaseModel):
     course: str = Field(description="Short course name exactly as given")
     expected_grade: str = Field(description="Most likely final letter grade, e.g. 'B+' or 'A0'")
     grade_range: str = Field(description="Realistic range, e.g. 'B0 – A-'")
     confidence: str = Field(description="'высокая', 'средняя' или 'низкая'")
-    reasoning: str = Field(description="2-3 short sentences in Russian: why, what drives it, effect of curve / class average if known")
-    to_improve: str = Field(default="", description="One concrete sentence in Russian: what score on remaining work is needed for the next grade, if computable")
+    reasoning: str = Field(description="1-2 concise sentences in Russian: why, key scores, curve/class stats impact")
+    to_improve: str = Field(default="", description="One concrete sentence in Russian: exact score needed on remaining work (use precomputed needed_hint)")
 
 
 class GradeForecast(BaseModel):
     courses: list[CourseForecast]
-    overall: str = Field(description="2-3 sentence overall summary in Russian, incl. a rough expected GPA on a 4.3 scale if possible")
+    overall: str = Field(description="1-2 sentence overall summary in Russian with expected GPA on 4.3 scale")
 
 
-def build_forecast(uid: int, courses: list[dict]) -> GradeForecast:
-    payload = []
-    for c in courses:
+def _build_math_fallback_forecast(math_rows: list[dict]) -> GradeForecast:
+    """Мгновенный резервный прогноз, если все модели Gemini временно перегружены (503/504)."""
+    items = []
+    gpas = []
+    for m in math_rows:
+        items.append(CourseForecast(
+            course=m["course"],
+            expected_grade=m["baseline_grade"],
+            grade_range=m["baseline_range"],
+            confidence=m["baseline_confidence"],
+            reasoning=m["math_reasoning"],
+            to_improve=m["needed_hint"],
+        ))
+        if m["current_percent"] is not None:
+            gpas.append(m["gpa_points"])
+    avg_gpa = round(sum(gpas) / len(gpas), 2) if gpas else None
+    overall = (
+        f"Ориентировочный средний GPA по оцененным курсам: ~{avg_gpa:.2f} / 4.30."
+        if avg_gpa is not None
+        else "Оценок в журнале пока мало — прогноз уточнится по мере выставления баллов."
+    )
+    return GradeForecast(courses=items, overall=overall)
+
+
+def build_forecast(uid: int, courses: list[dict], refresh: bool = False) -> GradeForecast:
+    if not courses:
+        return GradeForecast(courses=[], overall="Нет курсов для расчёта.")
+
+    def _collect_one(c: dict) -> tuple[dict, dict]:
         grades = get_course_grades(uid, c["id"])
         policy = load_policy(uid, c["id"]) or {}
-        standing = compute_course_standing(grades, policy)
-        payload.append({
+        ann = get_course_announcement_stats(uid, c["id"])
+        math_fc = compute_course_math_forecast(c["short"], grades, policy)
+        graded_brief = [
+            f"{g['name']}: {g['score']:g}/{g['possible']:g}" + (" (вписано)" if g.get("manual") else "")
+            for g in grades
+            if g["graded"] and not g["calculated"] and g["score"] is not None and g["possible"]
+        ][:10]
+        compact = {
             "course": c["short"],
-            "korean_name": c["korean"],
-            "grades": [
-                {
-                    "item": g["name"], "score": g["score"], "possible": g["possible"], "graded": g["graded"],
-                    "calculated_total": g["calculated"], "entered_by_student": g.get("manual", False),
-                }
-                for g in grades
+            "current_pct": math_fc["current_percent"],
+            "weight_covered_pct": math_fc["weight_covered"],
+            "remaining_weight_pct": math_fc["remaining_weight"],
+            "remaining_work": math_fc["remaining_work"],
+            "components": [
+                {"name": comp["name"], "w": comp["weight"], "avg_pct": comp["avg_percent"]}
+                for comp in math_fc["standing"].get("components", [])
             ],
-            "grading_policy": {k: policy.get(k) for k in ("found", "components", "grading_type", "curve", "curve_details", "letter_cutoffs", "other_rules", "confidence")},
+            "graded": graded_brief,
+            "curve": policy.get("curve", "unknown"),
+            "curve_details": (policy.get("curve_details") or "")[:160],
+            "cutoffs": (policy.get("letter_cutoffs") or "")[:140],
+            "rules": (policy.get("other_rules") or "")[:160],
             "class_stats": policy.get("class_stats"),
-            "announcements_about_stats": get_course_announcement_stats(uid, c["id"]),
-            "computed": standing,
-        })
-    today = datetime.date.today().isoformat()
+            "z_score": math_fc["z_score"],
+            "announcements_stats": (ann or "")[:350],
+            "math_baseline": {
+                "grade": math_fc["baseline_grade"],
+                "range": math_fc["baseline_range"],
+                "confidence": math_fc["baseline_confidence"],
+                "needed_hint": math_fc["needed_hint"],
+            },
+        }
+        return compact, math_fc
+
+    workers = min(5, max(1, len(courses)))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pairs = list(pool.map(_collect_one, courses))
+    else:
+        pairs = [_collect_one(courses[0])]
+
+    payload = [p[0] for p in pairs]
+    math_rows = [p[1] for p in pairs]
+
+    # Кэшируем готовый прогноз по отпечатку оценок/политик: если баллы не менялись, повторный клик мгновенный
+    fp_raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    fp = hashlib.sha1(fp_raw.encode("utf-8")).hexdigest()[:16]
+    cache_key = (uid, "forecast_v2", fp)
+    if not refresh:
+        hit = _cache.get(cache_key)
+        if hit and time.time() - hit[0] < CACHE_TTL_SEC:
+            return hit[1]
+
+    gpas = [m["gpa_points"] for m in math_rows if m["current_percent"] is not None]
+    baseline_gpa = round(sum(gpas) / len(gpas), 2) if gpas else None
+
     prompt = (
-        f"Сегодня {today}. Студент DGIST (Корея) просит прикинуть итоговые буквенные оценки по курсам.\n"
-        "Шкала DGIST: A+ 4.3, A0 4.0, A- 3.7, B+ 3.3, B0 3.0, B- 2.7, C+ 2.3, C0 2.0, C- 1.7, D+ 1.3, D0 1.0, D- 0.7, F 0.\n"
-        "Правила рассуждения:\n"
-        "- Опирайся на computed.weighted_percent (по весам силлабуса) или points_percent, если весов нет; учитывай, какая доля веса уже оценена.\n"
-        "- Если есть кёрв/상대평가, оценивай по положению относительно среднего класса: используй class_stats или цифры из объявлений (mean/σ → z-score). "
-        "Без статистики класса говори об этом прямо и снижай уверенность.\n"
-        "- Если есть шкала (letter_cutoffs) и абсолютное оценивание — применяй её.\n"
-        "- entered_by_student=true — балл, который студент вписал сам (в LMS ещё не выставлен): учитывай его как настоящий.\n"
-        "- Не выдумывай данные; будь честной и конкретной. Курсы без оценок — с низкой уверенностью.\n\n"
+        f"Дата: {datetime.date.today().isoformat()}. Вуз: DGIST (шкала 4.3: A+ 4.3, A0 4.0, A- 3.7, B+ 3.3, B0 3.0, B- 2.7, C+ 2.3, C0 2.0).\n"
+        f"Арифметика баллов и весов уже посчитана в math_baseline (базовый GPA ~{baseline_gpa if baseline_gpa is not None else '—'}/4.30) — НЕ пересчитывай проценты вручную.\n"
+        "Правила:\n"
+        "1) Если curve='yes' (относительный кёрв DGIST: обычно топ ~30% = A, топ ~70% = A+B) и в announcements_stats есть среднее/медиана/σ экзаменов — "
+        "оценивай СТРОГО относительно среднего класса: балл около среднего (z≈0) на кёрве даёт B0/B+ (НЕ C и НЕ D, даже если сырой балл 48%!), "
+        "выше среднего на +0.6σ..+1.2σ → A-/A0/A+, ниже на -0.7σ..-1.2σ → B-/C+.\n"
+        "2) Если шкала абсолютная (cutoffs заданы или curve='no') — опирайся на math_baseline и точный расчёт needed_hint.\n"
+        "3) Пиши по 1–2 живых и конкретных предложения на курс.\n\n"
         f"ДАННЫЕ:\n{json.dumps(payload, ensure_ascii=False)}"
     )
-    return _gemini_structured(prompt, GradeForecast, "Ты — академический консультант. Отвечай по-русски, кратко и по делу.")
+    try:
+        fc = _gemini_structured(prompt, GradeForecast, "Ты — лаконичный академический консультант DGIST. Пиши по-русски, точно по цифрам.")
+    except Exception as ex:
+        print(f"[LMS] Gemini forecast fallback to deterministic math: {ex}")
+        fc = _build_math_fallback_forecast(math_rows)
+
+    _cache[cache_key] = (time.time(), fc)
+    return fc
 
 
 def esc(s) -> str:

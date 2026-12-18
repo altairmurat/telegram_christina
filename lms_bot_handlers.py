@@ -9,15 +9,18 @@ Telegram-интерфейс DGIST LMS: подключение аккаунта, 
 
 import asyncio
 import re
+import time
 import traceback
 
 from telethon import Button, events
+from telethon.errors import MessageNotModifiedError
 
 import dgist_lms as lms
 from dgist_lms import esc
 
 _pending_username: dict[int, str] = {}
-_busy: set[int] = set()
+_busy_ts: dict[int, float] = {}
+_BUSY_TTL_SEC = 65.0
 
 PRIVATE_ONLY_TEXT = "🔒 Оценки — личное. Напиши мне в личку: /lms"
 NOT_CONNECTED_TEXT = (
@@ -314,7 +317,11 @@ def format_forecast(fc, title: str, term_key: str = "", missing: list[dict] | No
     text = "\n".join(lines)
     if len(text) > 4000:
         text = text[:3980] + "\n…"
-    btns.append([Button.inline("📊 Оценки", f"lms:g:{term_key}".encode()), Button.inline("⬅️ Меню LMS", b"lms:hub")])
+    btns.append([
+        Button.inline("📊 Оценки", f"lms:g:{term_key}".encode()),
+        Button.inline("🔄 Обновить", f"lms:all:{term_key}".encode()),
+        Button.inline("⬅️ LMS", b"lms:hub"),
+    ])
     return text, btns
 
 
@@ -347,6 +354,13 @@ def _friendly_error(ex: Exception) -> str:
     return f"❌ <b>Ошибка LMS:</b> {esc(str(ex)[:300])}"
 
 
+async def _safe_edit(target, text: str, **kwargs):
+    try:
+        return await target.edit(text, **kwargs)
+    except MessageNotModifiedError:
+        return target
+
+
 async def _show(event, builder, *args, edit: bool = False):
     try:
         txt, btns = await asyncio.to_thread(builder, *args)
@@ -354,7 +368,7 @@ async def _show(event, builder, *args, edit: bool = False):
         traceback.print_exc()
         txt, btns = _friendly_error(ex), None
     if edit:
-        await event.edit(txt, parse_mode="html", buttons=btns, link_preview=False)
+        await _safe_edit(event, txt, parse_mode="html", buttons=btns, link_preview=False)
     else:
         await event.reply(txt, parse_mode="html", buttons=btns, link_preview=False)
 
@@ -365,26 +379,27 @@ async def _ensure_policies(uid: int, courses: list[dict], status_msg, force: boo
         if existing and existing.get("extracted_at") and not force:
             continue
         try:
-            await status_msg.edit(f"📄 Читаю силлабус {i}/{len(courses)}: <b>{esc(c['short'])}</b>…", parse_mode="html")
+            await _safe_edit(status_msg, f"📄 Читаю силлабус {i}/{len(courses)}: <b>{esc(c['short'])}</b>…", parse_mode="html")
         except Exception:
             pass
         try:
-            await asyncio.to_thread(lms.extract_course_policy, uid, c, force)
+            await asyncio.wait_for(asyncio.to_thread(lms.extract_course_policy, uid, c, force), timeout=45.0)
         except Exception as ex:
             print(f"[LMS] policy extraction failed for {c['id']}: {ex}")
 
 
 async def run_lms_forecast(event, uid: int, course_hint: str = "", term_key: str | None = None, course_id: str | None = None, edit_msg=None, refresh: bool = False):
-    if uid in _busy:
-        await event.reply("⏳ Уже считаю прогноз, подожди немного.")
+    now = time.time()
+    prev_ts = _busy_ts.get(uid)
+    if prev_ts and (now - prev_ts) < _BUSY_TTL_SEC:
+        await event.reply("⏳ Уже считаю прогноз, подожди пару секунд.")
         return
-    _busy.add(uid)
+    _busy_ts[uid] = now
     st = edit_msg
     try:
-        if refresh:
-            if edit_msg is not None:
-                await edit_msg.edit("🔄 Обновляю курсы и оценки из LMS…")
-        courses = await asyncio.to_thread(lms.list_courses, uid, refresh)
+        if refresh and edit_msg is not None:
+            await _safe_edit(edit_msg, "🔄 Обновляю курсы и оценки из LMS…")
+        courses = await asyncio.wait_for(asyncio.to_thread(lms.list_courses, uid, refresh), timeout=30.0)
         term = _term_by_key(courses, term_key)
         targets = [c for c in courses if c["term"] == term]
         title = lms.term_label(term)
@@ -401,29 +416,37 @@ async def run_lms_forecast(event, uid: int, course_hint: str = "", term_key: str
         if st is None:
             st = await event.reply("🔮 Собираю оценки и системы оценивания…")
         else:
-            await st.edit("🔮 Собираю оценки и системы оценивания…")
+            await _safe_edit(st, "🔮 Собираю оценки и системы оценивания…")
         if refresh:
-            for c in targets:
-                await asyncio.to_thread(lms.get_course_grades, uid, c["id"], True)
+            await asyncio.wait_for(
+                asyncio.gather(*(asyncio.to_thread(lms.get_course_grades, uid, c["id"], True) for c in targets)),
+                timeout=35.0,
+            )
         await _ensure_policies(uid, targets, st)
-        await st.edit("🧮 Считаю прогноз…")
-        fc = await asyncio.to_thread(lms.build_forecast, uid, targets)
+        await _safe_edit(st, "🧮 Считаю прогноз…")
+        fc = await asyncio.wait_for(asyncio.to_thread(lms.build_forecast, uid, targets, refresh), timeout=35.0)
         missing = []
         for c in targets:
             p = await asyncio.to_thread(lms.load_policy, uid, c["id"])
             if not (p and p.get("found")):
                 missing.append(c)
         txt, btns = format_forecast(fc, title, _term_key(term), missing)
-        await st.edit(txt, parse_mode="html", buttons=btns, link_preview=False)
+        await _safe_edit(st, txt, parse_mode="html", buttons=btns, link_preview=False)
+    except asyncio.TimeoutError:
+        msg = "⚠️ <b>LMS или сервер ИИ отвечает слишком долго.</b> Попробуй нажать ещё раз через пару секунд."
+        if st:
+            await _safe_edit(st, msg, parse_mode="html")
+        else:
+            await event.reply(msg, parse_mode="html")
     except Exception as ex:
         traceback.print_exc()
         msg = _friendly_error(ex)
         if st:
-            await st.edit(msg, parse_mode="html")
+            await _safe_edit(st, msg, parse_mode="html")
         else:
             await event.reply(msg, parse_mode="html")
     finally:
-        _busy.discard(uid)
+        _busy_ts.pop(uid, None)
 
 
 async def run_lms_grades(event, uid: int, course_hint: str = ""):

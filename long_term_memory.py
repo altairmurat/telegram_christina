@@ -214,7 +214,14 @@ class MemoryExtractionPipeline:
     def _get_client(self):
         if self._client is None and self.api_key:
             from google import genai
-            self._client = genai.Client(api_key=self.api_key)
+            from google.genai import types
+            self._client = genai.Client(
+                api_key=self.api_key,
+                http_options=types.HttpOptions(
+                    timeout=12_000,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
         return self._client
 
     async def analyze_dialogue(
@@ -241,7 +248,7 @@ class MemoryExtractionPipeline:
                 response_schema=FactExtractionResult,
                 temperature=0.1,
             )
-            model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+            model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
             resp = await client.aio.models.generate_content(
                 model=model_name,
                 contents=prompt,

@@ -32,14 +32,24 @@ from env import GEMINI_API_KEY, OWNER_ID
 import models
 
 logger = logging.getLogger(__name__)
-_genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+_genai_client = (
+    genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options=types.HttpOptions(
+            timeout=30_000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
+    if GEMINI_API_KEY
+    else None
+)
 _tables_ready = False
 
 MODEL_FALLBACKS = (
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
 )
 
 THEME_PALETTES: dict[str, dict[str, str]] = {

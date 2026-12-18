@@ -1,5 +1,5 @@
 """Auto-generated version file for deployment diagnostics."""
 
-COMMIT_SHA = "family-doc-studio-v1"
-COMMIT_DATE = "2026-12-15 +0900"
-COMMIT_MESSAGE = "feat(doc-studio): Kazakh/Russian PDF & Word generator, crossword grid engine, photo references, iterative edits & @username whitelist"
+COMMIT_SHA = "lms-fast-forecast-v2"
+COMMIT_DATE = "2026-12-18 +0900"
+COMMIT_MESSAGE = "perf(lms): precompute grade math, lighten forecast prompt, add fast Gemini timeouts & fallback"
