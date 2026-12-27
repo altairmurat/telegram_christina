@@ -1,5 +1,5 @@
 """Auto-generated version file for deployment diagnostics."""
 
-COMMIT_SHA = "lms-fast-forecast-v2"
-COMMIT_DATE = "2026-12-18 +0900"
-COMMIT_MESSAGE = "perf(lms): precompute grade math, lighten forecast prompt, add fast Gemini timeouts & fallback"
+COMMIT_SHA = "db-resilience-health-v3"
+COMMIT_DATE = "2026-12-27 +0900"
+COMMIT_MESSAGE = "fix(bot): keep chat alive when Supabase is paused, add /health endpoint & friendly DB-paused notices"

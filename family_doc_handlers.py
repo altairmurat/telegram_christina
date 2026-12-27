@@ -344,14 +344,19 @@ async def try_handle_doc_reply_or_followup(client, event, uid: int, sender, text
             pass
 
     # 2. Недавний документ (< 25 мин) + явная просьба что-то подправить или сменить формат
-    latest = await asyncio.to_thread(get_latest_family_document_sync, uid)
+    # Сначала проверяем текст без похода в БД, чтобы обычные сообщения («привет», «как дела») не трогали Postgres
+    if not looks_like_doc_revision_text(clean):
+        return False
+    low = clean.lower()
+    if any(k in low for k in ("жаңа ", "новый ", "новую ", "новое ", "другой ", "басқа тақырып")):
+        return False
+    try:
+        latest = await asyncio.to_thread(get_latest_family_document_sync, uid)
+    except Exception:
+        return False
     if latest and latest.get("updated_at"):
         age_sec = (datetime.datetime.utcnow() - latest["updated_at"]).total_seconds()
-        if age_sec <= 25 * 60 and looks_like_doc_revision_text(clean):
-            # Если человек явно просит создать СОВЕРШЕННО НОВЫЙ кроссворд/файл на новую тему — не путаем с правкой
-            low = clean.lower()
-            if any(k in low for k in ("жаңа ", "новый ", "новую ", "новое ", "другой ", "басқа тақырып")):
-                return False
+        if age_sec <= 25 * 60:
             await run_doc_studio_revise(client, event, uid, latest["doc_id"], clean)
             return True
 

@@ -1086,7 +1086,10 @@ async def try_handle_reply_to_council_message(event, uid: int, text: str) -> boo
     if not rmsg:
         return False
 
-    sess = await asyncio.to_thread(_find_active_session_by_reply_msg_sync, uid, int(rmsg.id))
+    try:
+        sess = await asyncio.to_thread(_find_active_session_by_reply_msg_sync, uid, int(rmsg.id))
+    except Exception:
+        return False
     if not sess:
         return False
 

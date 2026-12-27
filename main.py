@@ -117,9 +117,24 @@ async def _run_outbox_background_loop():
     while True:
         try:
             await _outbox_worker.process_single_batch(batch_size=10)
+            await asyncio.sleep(3)
         except Exception as ex:
             print(f"[OutboxWorker] Error: {ex}")
-        await asyncio.sleep(3)
+            await asyncio.sleep(30)
+
+
+async def _run_render_keepalive_loop():
+    """Мягкий self-ping каждые 9 минут, если задан публичный WEBAPP_URL."""
+    base = (WEBAPP_URL or "").strip().rstrip("/")
+    if not base.startswith("http"):
+        return
+    import requests as _req
+    while True:
+        await asyncio.sleep(540)
+        try:
+            await asyncio.to_thread(_req.get, f"{base}/", timeout=10)
+        except Exception:
+            pass
 pending_photos, pending_captions, photo_tasks = defaultdict(list), {}, {}
 pending_pdfs: dict[int, dict] = {}
 
@@ -1170,6 +1185,7 @@ async def startup_event():
         print(f"get_me error: {e}")
     spawn_background(run_reminder_worker(client))
     spawn_background(_run_outbox_background_loop())
+    spawn_background(_run_render_keepalive_loop())
     try:
         await client(functions.bots.SetBotCommandsRequest(
             scope=types.BotCommandScopeDefault(),
@@ -1205,12 +1221,51 @@ async def shutdown_event():
     await client.disconnect()
 
 @app.get("/")
-async def ping(): return {"status": "ok"}
+async def ping(): return {"status": "ok", "bot_connected": bool(client.is_connected()), "bot": BOT_USERNAME}
+
+
+@app.get("/health")
+async def health_check():
+    from sqlalchemy import text as _sql_text
+    db_ok, db_err = False, ""
+    try:
+        def _probe_db():
+            with engine.connect() as conn:
+                conn.execute(_sql_text("SELECT 1"))
+        await asyncio.to_thread(_probe_db)
+        db_ok = True
+    except Exception as ex:
+        db_err = str(ex)[:220]
+    return {
+        "ok": bool(client.is_connected()) and db_ok,
+        "status": "ok" if db_ok else "degraded_db",
+        "bot_connected": bool(client.is_connected()),
+        "bot_username": BOT_USERNAME,
+        "db_ok": db_ok,
+        "db_error": db_err,
+    }
+
+
+def _friendly_runtime_error(ex: Exception) -> str:
+    s = str(ex)
+    low = s.lower()
+    if "tenant/user" in low or "operationalerror" in low or "pooler.supabase.com" in low or "connection to server" in low:
+        return (
+            "⚠️ <b>База данных Supabase сейчас на паузе.</b>\n"
+            "На бесплатном тарифе Supabase засыпает через 7 дней без захода в панель.\n\n"
+            "Открой <code>supabase.com/dashboard</code> → выбери проект → нажми <b>Restore project</b> (займёт ~1 минуту). "
+            "Обычный чат со мной работает уже сейчас!"
+        )
+    return f"❌ Ошибка: <code>{html.escape(s[:300])}</code>"
+
 
 def save_communication(username, usermessage):
-    with SessionLocal() as db:
-        db.add(models.Communication(username=username, usermessage=usermessage))
-        db.commit()
+    try:
+        with SessionLocal() as db:
+            db.add(models.Communication(username=username, usermessage=usermessage))
+            db.commit()
+    except Exception as ex:
+        print(f"[DB] save_communication skipped: {ex}")
 
 class EditDraftModel(BaseModel):
     message_id: int = 0
@@ -1371,16 +1426,17 @@ async def help_msg(e):
 async def forget_me_cmd(e):
     """Инкрементирует current_epoch для пользователя в транзакции и пишет PURGE_EPOCH в outbox."""
     uid = e.sender_id
-    user_uuid = get_or_create_user_uuid(uid)
-    
-    old_ep, new_ep = await asyncio.to_thread(advance_user_epoch_transactional, SessionLocal, user_uuid)
-    
-    # Инвалидируем Redis версионированный кэш для старой эпохи
-    await _redis_cache_aside.publish_invalidation(user_id=str(user_uuid), epoch=old_ep)
     clear_user_context(uid)
     user_states.pop(uid, None)
     _cleanup_user_temp_state(uid)
-    
+    try:
+        user_uuid = get_or_create_user_uuid(uid)
+        old_ep, new_ep = await asyncio.to_thread(advance_user_epoch_transactional, SessionLocal, user_uuid)
+        await _redis_cache_aside.publish_invalidation(user_id=str(user_uuid), epoch=old_ep)
+    except Exception as ex:
+        await e.reply(_friendly_runtime_error(ex), parse_mode="html")
+        return
+
     await e.reply(
         f"🛡 <b>Память и контекст сброшены!</b>\n\n"
         f"• Старая эпоха: <code>{old_ep}</code>\n"
@@ -1395,15 +1451,18 @@ async def forget_me_cmd(e):
 async def my_context_cmd(e):
     """Возвращает из БД только факты текущей эпохи с confidence_score >= 0.85, отсекая сарказм и шум."""
     uid = e.sender_id
-    user_uuid = get_or_create_user_uuid(uid)
-    
-    with SessionLocal() as s:
-        cur_epoch = get_user_current_epoch(s, user_uuid)
-        
-    async def _loader(uid_str: str, epoch_num: int):
-        return await asyncio.to_thread(fetch_user_audited_facts, SessionLocal, uuid.UUID(uid_str), epoch_num, 0.85)
-        
-    facts = await _redis_cache_aside.get_active_facts(str(user_uuid), _loader, epoch=cur_epoch)
+    try:
+        user_uuid = get_or_create_user_uuid(uid)
+        with SessionLocal() as s:
+            cur_epoch = get_user_current_epoch(s, user_uuid)
+
+        async def _loader(uid_str: str, epoch_num: int):
+            return await asyncio.to_thread(fetch_user_audited_facts, SessionLocal, uuid.UUID(uid_str), epoch_num, 0.85)
+
+        facts = await _redis_cache_aside.get_active_facts(str(user_uuid), _loader, epoch=cur_epoch)
+    except Exception as ex:
+        await e.reply(_friendly_runtime_error(ex), parse_mode="html")
+        return
     
     if not facts:
         await e.reply(
@@ -2072,7 +2131,7 @@ async def necessary_task_handler(event):
                     await send_response_smart(client, event, ans, user_text=txt)
                     await asyncio.to_thread(save_communication, sender.username if sender else None, txt)
             else: await event.reply("Не удалось распознать речь.")
-        except Exception as ex: await event.reply(f"Ошибка аудио: {ex}")
+        except Exception as ex: await event.reply(_friendly_runtime_error(ex), parse_mode="html")
         finally:
             # Сбрасываем только «старое» состояние; новое (например, ожидание email) оставляем
             if state is not None and user_states.get(uid) == state:
@@ -2112,4 +2171,4 @@ async def necessary_task_handler(event):
                 ans = await ask_gemini_with_typing(event.chat_id, clean_txt, uid)
                 await send_response_smart(client, event, ans)
                 await asyncio.to_thread(save_communication, sender.username if sender else None, clean_txt)
-        except Exception as ex: await event.reply(f"Ошибка: {ex}")
+        except Exception as ex: await event.reply(_friendly_runtime_error(ex), parse_mode="html")

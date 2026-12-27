@@ -351,6 +351,12 @@ def _friendly_error(ex: Exception) -> str:
         return NOT_CONNECTED_TEXT
     if isinstance(ex, lms.LmsLoginError):
         return f"❌ <b>Не получилось войти в LMS:</b> {esc(ex)}\nЕсли менял пароль — переподключи: /connectlms"
+    low = str(ex).lower()
+    if "tenant/user" in low or "operationalerror" in low or "pooler.supabase.com" in low or "connection to server" in low:
+        return (
+            "⚠️ <b>База данных Supabase сейчас на паузе.</b>\n"
+            "Открой <code>supabase.com/dashboard</code> → нажми <b>Restore project</b> (1 мин), чтобы заработали сохранённые сессии и оценки."
+        )
     return f"❌ <b>Ошибка LMS:</b> {esc(str(ex)[:300])}"
 
 
@@ -453,7 +459,12 @@ async def run_lms_grades(event, uid: int, course_hint: str = ""):
     if not event.is_private:
         await event.reply(PRIVATE_ONLY_TEXT)
         return
-    if not await asyncio.to_thread(lms.is_lms_connected, uid):
+    try:
+        connected = await asyncio.to_thread(lms.is_lms_connected, uid)
+    except Exception as ex:
+        await event.reply(_friendly_error(ex), parse_mode="html")
+        return
+    if not connected:
         await event.reply(NOT_CONNECTED_TEXT, parse_mode="html", buttons=[[Button.inline("🔗 Подключить LMS", b"lms:connect")]])
         return
     st = await event.reply("📊 Загружаю оценки из LMS…")
@@ -669,7 +680,11 @@ def register_lms_handlers(client, user_states: dict):
     async def forecast_cmd(e):
         if not e.is_private:
             return await e.reply(PRIVATE_ONLY_TEXT)
-        if not await asyncio.to_thread(lms.is_lms_connected, e.sender_id):
+        try:
+            connected = await asyncio.to_thread(lms.is_lms_connected, e.sender_id)
+        except Exception as ex:
+            return await e.reply(_friendly_error(ex), parse_mode="html")
+        if not connected:
             return await e.reply(NOT_CONNECTED_TEXT, parse_mode="html")
         await run_lms_forecast(e, e.sender_id, (e.pattern_match.group(3) or "").strip())
 
@@ -681,7 +696,10 @@ def register_lms_handlers(client, user_states: dict):
 
     @client.on(events.NewMessage(pattern=r"(?i)^/disconnectlms(@\w+)?(\s|$)"))
     async def disconnect_cmd(e):
-        await asyncio.to_thread(lms.delete_lms_account, e.sender_id)
+        try:
+            await asyncio.to_thread(lms.delete_lms_account, e.sender_id)
+        except Exception as ex:
+            return await e.reply(_friendly_error(ex), parse_mode="html")
         await e.reply("🗑 LMS отключена: логин, пароль, сессия и сохранённые системы оценивания удалены.")
 
     @client.on(events.CallbackQuery(pattern=rb"^lms:"))
@@ -716,9 +734,14 @@ def register_lms_handlers(client, user_states: dict):
             await event.answer("Готово")
             return await event.edit("🗑 LMS отключена, данные удалены. Подключить снова: /connectlms")
 
-        if not await asyncio.to_thread(lms.is_lms_connected, uid):
+        try:
+            connected = await asyncio.to_thread(lms.is_lms_connected, uid)
+        except Exception as ex:
             await event.answer()
-            return await event.edit(NOT_CONNECTED_TEXT, parse_mode="html", buttons=[[Button.inline("🔗 Подключить LMS", b"lms:connect")]])
+            return await _safe_edit(event, _friendly_error(ex), parse_mode="html")
+        if not connected:
+            await event.answer()
+            return await _safe_edit(event, NOT_CONNECTED_TEXT, parse_mode="html", buttons=[[Button.inline("🔗 Подключить LMS", b"lms:connect")]])
 
         if action == "hub":
             await event.answer()

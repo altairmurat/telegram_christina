@@ -126,28 +126,31 @@ def is_owner_id(user_id: int | None) -> bool:
 def is_family_doc_user(user_id: int | None, username: str | None = None) -> bool:
     if is_owner_id(user_id):
         return True
-    _ensure_tables()
-    uname = normalize_tg_username(username)
-    with SessionLocal() as db:
-        filters = []
-        if user_id:
-            filters.append(models.FamilyDocUser.telegram_user_id == int(user_id))
-        if uname:
-            filters.append(models.FamilyDocUser.username == uname)
-        if not filters:
-            return False
-        row = db.query(models.FamilyDocUser).filter(or_(*filters)).first()
-        if row:
-            changed = False
-            if user_id and not row.telegram_user_id:
-                row.telegram_user_id = int(user_id)
-                changed = True
-            if uname and row.username != uname:
-                row.username = uname
-                changed = True
-            if changed:
-                db.commit()
-            return True
+    try:
+        _ensure_tables()
+        uname = normalize_tg_username(username)
+        with SessionLocal() as db:
+            filters = []
+            if user_id:
+                filters.append(models.FamilyDocUser.telegram_user_id == int(user_id))
+            if uname:
+                filters.append(models.FamilyDocUser.username == uname)
+            if not filters:
+                return False
+            row = db.query(models.FamilyDocUser).filter(or_(*filters)).first()
+            if row:
+                changed = False
+                if user_id and not row.telegram_user_id:
+                    row.telegram_user_id = int(user_id)
+                    changed = True
+                if uname and row.username != uname:
+                    row.username = uname
+                    changed = True
+                if changed:
+                    db.commit()
+                return True
+    except Exception as exc:
+        logger.warning("[DocStudio] is_family_doc_user DB check failed: %s", exc)
     return False
 
 
@@ -315,46 +318,62 @@ def update_family_document_sync(doc_id: str, **fields: Any) -> dict[str, Any] | 
 
 
 def get_family_document_sync(doc_id: str) -> dict[str, Any] | None:
-    _ensure_tables()
-    with SessionLocal() as db:
-        row = db.query(models.FamilyDocument).filter_by(doc_id=doc_id).first()
-        return _doc_row_to_dict(row) if row else None
+    try:
+        _ensure_tables()
+        with SessionLocal() as db:
+            row = db.query(models.FamilyDocument).filter_by(doc_id=doc_id).first()
+            return _doc_row_to_dict(row) if row else None
+    except Exception as exc:
+        logger.warning("[DocStudio] get_family_document_sync failed: %s", exc)
+        return None
 
 
 def get_latest_family_document_sync(uid: int) -> dict[str, Any] | None:
-    _ensure_tables()
-    with SessionLocal() as db:
-        row = (
-            db.query(models.FamilyDocument)
-            .filter_by(telegram_user_id=int(uid))
-            .order_by(models.FamilyDocument.updated_at.desc())
-            .first()
-        )
-        return _doc_row_to_dict(row) if row else None
+    try:
+        _ensure_tables()
+        with SessionLocal() as db:
+            row = (
+                db.query(models.FamilyDocument)
+                .filter_by(telegram_user_id=int(uid))
+                .order_by(models.FamilyDocument.updated_at.desc())
+                .first()
+            )
+            return _doc_row_to_dict(row) if row else None
+    except Exception as exc:
+        logger.warning("[DocStudio] get_latest_family_document_sync failed: %s", exc)
+        return None
 
 
 def find_family_document_by_msg_sync(uid: int, msg_id: int) -> dict[str, Any] | None:
-    _ensure_tables()
-    with SessionLocal() as db:
-        row = (
-            db.query(models.FamilyDocument)
-            .filter_by(telegram_user_id=int(uid), last_message_id=int(msg_id))
-            .first()
-        )
-        return _doc_row_to_dict(row) if row else None
+    try:
+        _ensure_tables()
+        with SessionLocal() as db:
+            row = (
+                db.query(models.FamilyDocument)
+                .filter_by(telegram_user_id=int(uid), last_message_id=int(msg_id))
+                .first()
+            )
+            return _doc_row_to_dict(row) if row else None
+    except Exception as exc:
+        logger.warning("[DocStudio] find_family_document_by_msg_sync failed: %s", exc)
+        return None
 
 
 def list_user_documents_sync(uid: int, limit: int = 6) -> list[dict[str, Any]]:
-    _ensure_tables()
-    with SessionLocal() as db:
-        rows = (
-            db.query(models.FamilyDocument)
-            .filter_by(telegram_user_id=int(uid))
-            .order_by(models.FamilyDocument.updated_at.desc())
-            .limit(limit)
-            .all()
-        )
-        return [_doc_row_to_dict(r) for r in rows]
+    try:
+        _ensure_tables()
+        with SessionLocal() as db:
+            rows = (
+                db.query(models.FamilyDocument)
+                .filter_by(telegram_user_id=int(uid))
+                .order_by(models.FamilyDocument.updated_at.desc())
+                .limit(limit)
+                .all()
+            )
+            return [_doc_row_to_dict(r) for r in rows]
+    except Exception as exc:
+        logger.warning("[DocStudio] list_user_documents_sync failed: %s", exc)
+        return []
 
 
 # ============================================================================
